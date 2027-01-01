@@ -148,13 +148,6 @@ pub fn run(cfg: ClientCfg) -> io::Result<()> {
     let mut raw = RawSocket::open(&cfg.dev, RxFilter::Client { sport: remote.port(), dport: sport })?;
     let udp = UdpSocket::bind(cfg.local)?;
     udp.set_nonblocking(true)?;
-    #[cfg(not(windows))]
-    unsafe {
-        let sz: libc::c_int = 8 * 1024 * 1024;
-        libc::setsockopt(udp.as_raw_fd(), libc::SOL_SOCKET, libc::SO_RCVBUF, &sz as *const _ as *const libc::c_void, 4);
-        libc::setsockopt(udp.as_raw_fd(), libc::SOL_SOCKET, libc::SO_SNDBUF, &sz as *const _ as *const libc::c_void, 4);
-    }
-    #[cfg(windows)]
     crate::raw::tune_udp(&udp, 8 * 1024 * 1024);
     println!(
         "[fastcp client] local ip {} dev {} fake-tcp sport {} -> {} ; local udp {}",

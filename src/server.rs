@@ -228,13 +228,6 @@ pub fn run(cfg: ServerCfg) -> io::Result<()> {
                     if udp.connect(target).is_err() || udp.set_nonblocking(true).is_err() {
                         return;
                     }
-                    #[cfg(not(windows))]
-                    unsafe {
-                        let sz: libc::c_int = 4 * 1024 * 1024;
-                        libc::setsockopt(udp.as_raw_fd(), libc::SOL_SOCKET, libc::SO_RCVBUF, &sz as *const _ as *const libc::c_void, 4);
-                        libc::setsockopt(udp.as_raw_fd(), libc::SOL_SOCKET, libc::SO_SNDBUF, &sz as *const _ as *const libc::c_void, 4);
-                    }
-                    #[cfg(windows)]
                     crate::raw::tune_udp(&udp, 4 * 1024 * 1024);
                     queue_synack(&p, isn_s, tsval_s, local_ip, port, &mut batch);
                     let key = session_key(p.src, p.sport);

@@ -95,6 +95,44 @@ pub fn tune_udp(udp: &std::net::UdpSocket, size: i32) {
     imp::set_udp_buffers(udp, size);
 }
 
+#[cfg(not(windows))]
+fn set_socket_buffer(fd: c_int, opt: c_int, size: i32) {
+    unsafe {
+        // Linux clamps SO_RCVBUF/SO_SNDBUF to net.core.rmem_max/wmem_max (often only
+        // ~212 KB), which drops bursts before the userspace loop can drain them. Try the
+        // *FORCE variants first (requires CAP_NET_ADMIN; fastcp runs as root) so the
+        // requested multi-megabyte buffers actually take effect, then fall back.
+        #[cfg(target_os = "linux")]
+        {
+            let force_opt = if opt == libc::SO_RCVBUF {
+                libc::SO_RCVBUFFORCE
+            } else {
+                libc::SO_SNDBUFFORCE
+            };
+            if libc::setsockopt(
+                fd,
+                libc::SOL_SOCKET,
+                force_opt,
+                &size as *const _ as *const c_void,
+                4,
+            ) == 0
+            {
+                return;
+            }
+        }
+        libc::setsockopt(fd, libc::SOL_SOCKET, opt, &size as *const _ as *const c_void, 4);
+    }
+}
+
+/// Increase kernel send/receive buffers on a UDP socket (Linux/macOS backend).
+#[cfg(not(windows))]
+pub fn tune_udp(udp: &std::net::UdpSocket, size: i32) {
+    use std::os::fd::AsRawFd;
+    let fd = udp.as_raw_fd();
+    set_socket_buffer(fd, libc::SO_RCVBUF, size);
+    set_socket_buffer(fd, libc::SO_SNDBUF, size);
+}
+
 /// Strip Ethernet (and optional 802.1Q VLAN) header, returning the IPv4 packet.
 #[cfg(target_os = "macos")]
 #[inline]
@@ -168,8 +206,7 @@ mod imp {
                     libc::close(rx_fd);
                     return Err(e);
                 }
-                let buf_sz: c_int = 8 * 1024 * 1024;
-                libc::setsockopt(rx_fd, libc::SOL_SOCKET, libc::SO_RCVBUF, &buf_sz as *const _ as *const c_void, 4);
+                super::set_socket_buffer(rx_fd, libc::SO_RCVBUF, 8 * 1024 * 1024);
 
                 let tx_fd = libc::socket(libc::AF_INET, libc::SOCK_RAW | libc::SOCK_CLOEXEC, libc::IPPROTO_RAW);
                 if tx_fd < 0 {
@@ -184,8 +221,7 @@ mod imp {
                     libc::close(tx_fd);
                     return Err(e);
                 }
-                let snd_sz: c_int = 8 * 1024 * 1024;
-                libc::setsockopt(tx_fd, libc::SOL_SOCKET, libc::SO_SNDBUF, &snd_sz as *const _ as *const c_void, 4);
+                super::set_socket_buffer(tx_fd, libc::SO_SNDBUF, 8 * 1024 * 1024);
 
                 let mut rx_bufs = Box::new([[0u8; RX_BUF_SIZE]; RX_BATCH]);
                 let mut rx_iovs: Box<[libc::iovec; RX_BATCH]> = Box::new([libc::iovec { iov_base: std::ptr::null_mut(), iov_len: 0 }; RX_BATCH]);
