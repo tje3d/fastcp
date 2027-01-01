@@ -1,5 +1,5 @@
 use crate::proto::*;
-use crate::raw::{local_ipv4, RawSocket, RxFilter, TxBatch};
+use crate::raw::{local_ipv4, IcmpFilter, RawSocket, RxFilter, TcpFilter, TxBatch};
 use aes_gcm::Aes256Gcm;
 use std::io;
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, UdpSocket};
@@ -77,7 +77,14 @@ impl LocalUdp {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum ClientMode {
+    Tcp,
+    Icmp,
+}
+
 pub struct ClientCfg {
+    pub mode: ClientMode,
     pub remote: SocketAddrV4,
     pub local: SocketAddrV4,
     pub key: String,
@@ -206,6 +213,13 @@ fn queue_data(
 }
 
 pub fn run(cfg: ClientCfg) -> io::Result<()> {
+    match cfg.mode {
+        ClientMode::Tcp => run_tcp(cfg),
+        ClientMode::Icmp => run_icmp(cfg),
+    }
+}
+
+fn run_tcp(cfg: ClientCfg) -> io::Result<()> {
     let psk = derive_psk_key(&cfg.key);
     let remote = cfg.remote;
     let remote_ip = *remote.ip();
@@ -214,7 +228,13 @@ pub fn run(cfg: ClientCfg) -> io::Result<()> {
     let sport = cfg
         .sport
         .unwrap_or_else(|| 20000 + (random_u32() % 40000) as u16);
-    let mut raw = RawSocket::open(&dev, RxFilter::Client { sport: remote.port(), dport: sport })?;
+    let mut raw = RawSocket::open(
+        &dev,
+        RxFilter {
+            tcp: Some(TcpFilter::Client { sport: remote.port(), dport: sport }),
+            icmp: None,
+        },
+    )?;
     let mut udp = LocalUdp::bind(cfg.local)?;
     let dbg = crate::raw::debug_enabled();
     println!(
@@ -448,6 +468,356 @@ pub fn run(cfg: ClientCfg) -> io::Result<()> {
             let down = stat_rx_b as f64 * 8.0 / dt / 1e6;
             eprintln!(
                 "[fastcp client] tx {} pkts {:.1} Mbps | rx {} pkts {:.1} Mbps | total tx {} B rx {} B ({} / {} pkts)",
+                stat_tx_p, up, stat_rx_p, down, tx_bytes, rx_bytes, tx_pkts, rx_pkts
+            );
+            stat_t0 = Instant::now();
+            stat_tx_b = 0;
+            stat_rx_b = 0;
+            stat_tx_p = 0;
+            stat_rx_p = 0;
+            last_print = Instant::now();
+        }
+    }
+}
+
+struct IcmpConn {
+    icmp_id: u16,
+    icmp_seq: u16,
+    session_id: u64,
+    tsval_base: u32,
+    tx_ctr: u64,
+    replay: ReplayWindow,
+    c2s: Option<Aes256Gcm>,
+    s2c: Option<Aes256Gcm>,
+    established: bool,
+    last_syn: Instant,
+    syn_attempts: u32,
+    last_tx: Instant,
+    last_rx: Instant,
+}
+
+impl IcmpConn {
+    fn new(icmp_id: u16, icmp_seq: u16, now: Instant) -> Self {
+        IcmpConn {
+            icmp_id,
+            icmp_seq,
+            session_id: random_u64(),
+            tsval_base: random_u32(),
+            tx_ctr: 0,
+            replay: ReplayWindow::new(),
+            c2s: None,
+            s2c: None,
+            established: false,
+            last_syn: now,
+            syn_attempts: 1,
+            last_tx: now,
+            last_rx: now,
+        }
+    }
+}
+
+fn queue_icmp_syn(
+    c: &IcmpConn,
+    psk: &[u8; 32],
+    local_ip: Ipv4Addr,
+    remote_ip: Ipv4Addr,
+    batch: &mut TxBatch,
+) {
+    let token = icmp_client_token(psk, c.tsval_base, c.session_id);
+    let spec = IcmpSpec {
+        src: local_ip,
+        dst: remote_ip,
+        icmp_type: ICMP_TYPE_ECHO_REQUEST,
+        icmp_id: c.icmp_id,
+        icmp_seq: c.icmp_seq,
+        session_id: c.session_id,
+        flags: FLAG_SYN,
+    };
+    batch.push(remote_ip, 52, |buf| {
+        build_icmp_handshake(buf, &spec, c.tsval_base, 0, token)
+    });
+}
+
+fn queue_icmp_data(
+    c: &mut IcmpConn,
+    payload: &[u8],
+    local_ip: Ipv4Addr,
+    remote_ip: Ipv4Addr,
+    now: Instant,
+    batch: &mut TxBatch,
+) -> bool {
+    let cipher = match c.c2s.as_ref() {
+        Some(x) if c.established => x,
+        _ => return false,
+    };
+    if payload.len() > MAX_UDP_PAYLOAD {
+        return false;
+    }
+    let ctr = c.tx_ctr;
+    let total = 40 + 8 + payload.len() + 16;
+    let spec = IcmpSpec {
+        src: local_ip,
+        dst: remote_ip,
+        icmp_type: ICMP_TYPE_ECHO_REQUEST,
+        icmp_id: c.icmp_id,
+        icmp_seq: c.icmp_seq,
+        session_id: c.session_id,
+        flags: FLAG_ACK,
+    };
+    batch.push(remote_ip, total, |buf| {
+        build_icmp_data_packet(buf, &spec, cipher, ctr, payload)
+    });
+    c.tx_ctr = c.tx_ctr.wrapping_add(1);
+    c.last_tx = now;
+    true
+}
+
+fn run_icmp(cfg: ClientCfg) -> io::Result<()> {
+    let psk = derive_psk_key(&cfg.key);
+    let remote_ip = *cfg.remote.ip();
+    let dev = crate::raw::resolve_device(&cfg.dev, Some(remote_ip))?;
+    let local_ip = local_ipv4(&dev)?;
+    // Fixed echo id/seq for the lifetime of this process: keeps the Windows/macOS
+    // kernel filter selective (`icmp.Body == id<<16 | seq`) without needing to
+    // reinstall filters, and the server always echoes the latest id/seq it saw.
+    let icmp_id = (random_u32() & 0xffff) as u16;
+    let icmp_id = if icmp_id == 0 { 0x4242 } else { icmp_id };
+    let icmp_seq = (random_u32() & 0xffff) as u16;
+    let body = ((icmp_id as u32) << 16) | icmp_seq as u32;
+    let mut raw = RawSocket::open(
+        &dev,
+        RxFilter {
+            tcp: None,
+            icmp: Some(IcmpFilter::Client { body }),
+        },
+    )?;
+    let mut udp = LocalUdp::bind(cfg.local)?;
+    let dbg = crate::raw::debug_enabled();
+    println!(
+        "[fastcp client] local ip {} dev {} icmp id {:#06x} seq {:#06x} -> {} ; local udp {}",
+        local_ip, dev, icmp_id, icmp_seq, remote_ip, cfg.local
+    );
+
+    let now = Instant::now();
+    let mut conn = IcmpConn::new(icmp_id, icmp_seq, now);
+    let mut batch = TxBatch::new();
+    queue_icmp_syn(&conn, &psk, local_ip, remote_ip, &mut batch);
+    raw.send_packets(&batch)?;
+    batch.clear();
+
+    let mut tx_bytes = 0u64;
+    let mut tx_pkts = 0u64;
+    let mut rx_bytes = 0u64;
+    let mut rx_pkts = 0u64;
+    let mut stat_t0 = Instant::now();
+    let mut stat_tx_b = 0u64;
+    let mut stat_rx_b = 0u64;
+    let mut stat_tx_p = 0u64;
+    let mut stat_rx_p = 0u64;
+    let mut last_print = Instant::now();
+
+    loop {
+        let now = Instant::now();
+        udp.maybe_reset_idle(now);
+        // Handshake retransmit / keepalive / dead-link detection.
+        if !conn.established {
+            if now.duration_since(conn.last_syn) >= Duration::from_millis(300) {
+                if conn.syn_attempts < 20 {
+                    queue_icmp_syn(&conn, &psk, local_ip, remote_ip, &mut batch);
+                    conn.last_syn = now;
+                    conn.syn_attempts += 1;
+                } else if now.duration_since(conn.last_syn) > Duration::from_millis(1000) {
+                    conn = IcmpConn::new(icmp_id, icmp_seq, now);
+                    queue_icmp_syn(&conn, &psk, local_ip, remote_ip, &mut batch);
+                    conn.last_syn = now;
+                }
+            }
+        } else {
+            if now.duration_since(conn.last_tx) >= Duration::from_secs(2) {
+                queue_icmp_data(&mut conn, &[], local_ip, remote_ip, now, &mut batch);
+            }
+            if now.duration_since(conn.last_rx) > Duration::from_secs(45) {
+                println!("[fastcp client] no inbound traffic for 45s, re-handshaking");
+                conn = IcmpConn::new(icmp_id, icmp_seq, now);
+                queue_icmp_syn(&conn, &psk, local_ip, remote_ip, &mut batch);
+                conn.last_syn = now;
+            }
+        }
+        if !batch.is_empty() {
+            raw.send_packets(&batch)?;
+            batch.clear();
+        }
+
+        #[cfg(not(windows))]
+        let (raw_ready, udp_ready) = {
+            let mut fds = [
+                libc::pollfd { fd: raw.rx_fd(), events: libc::POLLIN, revents: 0 },
+                libc::pollfd { fd: udp.sock.as_raw_fd(), events: libc::POLLIN, revents: 0 },
+            ];
+            let pr = unsafe { libc::poll(fds.as_mut_ptr(), 2, 50) };
+            if pr < 0 {
+                let e = io::Error::last_os_error();
+                if e.kind() == io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return Err(e);
+            }
+            if dbg && (fds[0].revents != 0 || fds[1].revents != 0) {
+                eprintln!("[debug] poll revents raw={:#x} udp={:#x}", fds[0].revents, fds[1].revents);
+            }
+            (fds[0].revents & libc::POLLIN != 0, fds[1].revents & libc::POLLIN != 0)
+        };
+        #[cfg(windows)]
+        let (raw_ready, udp_ready) = {
+            let (r, u) = raw.wait_io(&[&udp.sock], 50)?;
+            (r, u.first().copied().unwrap_or(false))
+        };
+        let now = Instant::now();
+
+        if raw_ready {
+            let got = raw.recv_packets(|pkt| {
+                if pkt.len() < 20 || pkt[9] != 1 {
+                    if dbg { eprintln!("[debug] non-icmp packet len={}", pkt.len()); }
+                    return;
+                }
+                let (src, dst, icmp_type, icmp_id, session_id, flags, payload_off, payload_len) = {
+                    let p = match parse_icmp(pkt) {
+                        Some(p) => p,
+                        None => {
+                            if dbg { eprintln!("[debug] icmp parse failed len={}", pkt.len()); }
+                            return;
+                        }
+                    };
+                    (
+                        p.src,
+                        p.dst,
+                        p.icmp_type,
+                        p.icmp_id,
+                        p.session_id,
+                        p.flags,
+                        p.payload_off,
+                        p.payload.len(),
+                    )
+                };
+                if src != remote_ip || dst != local_ip || icmp_type != ICMP_TYPE_ECHO_REPLY || icmp_id != conn.icmp_id {
+                    return;
+                }
+                if !conn.established {
+                    if flags & FLAG_SYN != 0 && flags & FLAG_ACK != 0 {
+                        if session_id != conn.session_id || payload_len != ICMP_HANDSHAKE_LEN {
+                            return;
+                        }
+                        let ts_c_reply = u32::from_be_bytes([
+                            pkt[payload_off],
+                            pkt[payload_off + 1],
+                            pkt[payload_off + 2],
+                            pkt[payload_off + 3],
+                        ]);
+                        let tsval_s = u32::from_be_bytes([
+                            pkt[payload_off + 4],
+                            pkt[payload_off + 5],
+                            pkt[payload_off + 6],
+                            pkt[payload_off + 7],
+                        ]);
+                        let token_s = u32::from_be_bytes([
+                            pkt[payload_off + 8],
+                            pkt[payload_off + 9],
+                            pkt[payload_off + 10],
+                            pkt[payload_off + 11],
+                        ]);
+                        if ts_c_reply != conn.tsval_base {
+                            if dbg { eprintln!("[debug] icmp ts_c mismatch got {:#x} want {:#x}", ts_c_reply, conn.tsval_base); }
+                            return;
+                        }
+                        if token_s != icmp_server_token(&psk, conn.tsval_base, tsval_s, conn.session_id) {
+                            if dbg { eprintln!("[debug] icmp server token mismatch"); }
+                            return;
+                        }
+                        let km = derive_key_material_icmp(&psk, conn.tsval_base, tsval_s, conn.session_id);
+                        conn.c2s = Some(make_cipher(&km.c2s));
+                        conn.s2c = Some(make_cipher(&km.s2c));
+                        conn.tx_ctr = 0;
+                        conn.replay = ReplayWindow::new();
+                        conn.established = true;
+                        conn.last_rx = now;
+                        println!(
+                            "[fastcp client] ICMP tunnel established (id={:#06x}, server tsval={:#x})",
+                            conn.icmp_id, tsval_s
+                        );
+                    }
+                    return;
+                }
+                if flags & FLAG_SYN != 0 || flags & FLAG_ACK == 0 || session_id != conn.session_id {
+                    return;
+                }
+                if payload_len < DATA_OVERHEAD {
+                    return;
+                }
+                let ctr = u64::from_be_bytes([
+                    pkt[payload_off], pkt[payload_off + 1], pkt[payload_off + 2], pkt[payload_off + 3],
+                    pkt[payload_off + 4], pkt[payload_off + 5], pkt[payload_off + 6], pkt[payload_off + 7],
+                ]);
+                let ct_off = payload_off + 8;
+                let ct_len = payload_len - 8;
+                if ct_len > MAX_UDP_PAYLOAD + 16 {
+                    return;
+                }
+                let cipher = match conn.s2c.as_ref() {
+                    Some(c) => c,
+                    None => return,
+                };
+                if let Some(plain_len) = open_in_place(cipher, ctr, &mut pkt[ct_off..ct_off + ct_len]) {
+                    if conn.replay.accept(ctr) {
+                        conn.last_rx = now;
+                        if plain_len == 0 {
+                            // Encrypted keepalive from the server: refresh last_rx only.
+                            return;
+                        }
+                        rx_pkts += 1;
+                        rx_bytes += plain_len as u64;
+                        stat_rx_p += 1;
+                        stat_rx_b += plain_len as u64;
+                        let _ = udp.send(&pkt[ct_off..ct_off + plain_len]);
+                    }
+                }
+            })?;
+            if dbg && got > 0 { eprintln!("[debug] raw rx {} packets", got); }
+        }
+
+        if udp_ready {
+            for _ in 0..256 {
+                let mut buf = [0u8; MAX_UDP_PAYLOAD + 1];
+                match udp.recv(&mut buf) {
+                    Ok((n, Some(src))) => {
+                        udp.note_peer(src, now);
+                        if n <= MAX_UDP_PAYLOAD {
+                            if queue_icmp_data(&mut conn, &buf[..n], local_ip, remote_ip, now, &mut batch) {
+                                tx_pkts += 1;
+                                tx_bytes += n as u64;
+                                stat_tx_p += 1;
+                                stat_tx_b += n as u64;
+                            }
+                        }
+                    }
+                    Ok((_, None)) => {}
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(_) => break,
+                }
+            }
+        }
+
+        if !batch.is_empty() {
+            raw.send_packets(&batch)?;
+            batch.clear();
+        }
+
+        if cfg.stats && last_print.elapsed() >= Duration::from_secs(2) {
+            let dt = stat_t0.elapsed().as_secs_f64().max(0.001);
+            let up = stat_tx_b as f64 * 8.0 / dt / 1e6;
+            let down = stat_rx_b as f64 * 8.0 / dt / 1e6;
+            eprintln!(
+                "[fastcp client] icmp tx {} pkts {:.1} Mbps | rx {} pkts {:.1} Mbps | total tx {} B rx {} B ({} / {} pkts)",
                 stat_tx_p, up, stat_rx_p, down, tx_bytes, rx_bytes, tx_pkts, rx_pkts
             );
             stat_t0 = Instant::now();

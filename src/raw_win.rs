@@ -569,20 +569,45 @@ impl Drop for RawSocket {
 }
 
 fn filters_for(filter: RxFilter) -> (String, String) {
-    match filter {
-        // Client: RX = inbound server->client packets (source port = server port,
-        // destination port = local sport); TX = our outbound injected packets.
-        RxFilter::Client { sport, dport } => (
-            format!("inbound and ip and tcp.SrcPort == {} and tcp.DstPort == {}", sport, dport),
-            format!("outbound and ip and tcp.SrcPort == {} and tcp.DstPort == {}", dport, sport),
-        ),
-        // Server: RX = inbound client->server packets (destination port = listen port);
-        // TX = our outbound injected replies.
-        RxFilter::Server { dport } => (
-            format!("inbound and ip and tcp.DstPort == {}", dport),
-            format!("outbound and ip and tcp.SrcPort == {}", dport),
-        ),
+    let mut rx: Vec<String> = Vec::with_capacity(2);
+    let mut tx: Vec<String> = Vec::with_capacity(2);
+    if let Some(tcp) = filter.tcp {
+        match tcp {
+            // Client: RX = inbound server->client packets; TX = our outbound injected packets.
+            TcpFilter::Client { sport, dport } => {
+                rx.push(format!("(tcp.SrcPort == {} and tcp.DstPort == {})", sport, dport));
+                tx.push(format!("(tcp.SrcPort == {} and tcp.DstPort == {})", dport, sport));
+            }
+            // Server: RX = inbound client->server packets; TX = our outbound injected replies.
+            TcpFilter::Server { dport } => {
+                rx.push(format!("(tcp.DstPort == {})", dport));
+                tx.push(format!("(tcp.SrcPort == {})", dport));
+            }
+        }
     }
+    if let Some(icmp) = filter.icmp {
+        match icmp {
+            IcmpFilter::Server => {
+                rx.push("(icmp.Type == 8)".to_string());
+                tx.push("(icmp.Type == 0)".to_string());
+            }
+            IcmpFilter::Client { body } => {
+                rx.push(format!("(icmp.Type == 0 and icmp.Body == {})", body));
+                tx.push(format!("(icmp.Type == 8 and icmp.Body == {})", body));
+            }
+        }
+    }
+    let join = |mut parts: Vec<String>| -> String {
+        if parts.len() == 1 {
+            parts.pop().unwrap()
+        } else {
+            format!("({})", parts.join(" or "))
+        }
+    };
+    (
+        format!("inbound and ip and {}", join(rx)),
+        format!("outbound and ip and {}", join(tx)),
+    )
 }
 
 fn rx_loop(

@@ -24,10 +24,26 @@ pub fn debug_enabled() -> bool {
 pub const SOCKET_BUFFER_BYTES: i32 = 1024 * 1024;
 
 #[derive(Clone, Copy)]
-#[cfg_attr(not(windows), allow(dead_code))]
-pub enum RxFilter {
+#[allow(dead_code)]
+pub enum TcpFilter {
     Server { dport: u16 },
     Client { sport: u16, dport: u16 },
+}
+
+#[derive(Clone, Copy)]
+#[allow(dead_code)]
+pub enum IcmpFilter {
+    Server,
+    /// `body` is the fixed ICMP body word `(id << 16) | seq` used by the client;
+    /// backends with kernel-side port filtering (Windows) can match it exactly.
+    Client { body: u32 },
+}
+
+#[derive(Clone, Copy)]
+#[allow(dead_code)]
+pub struct RxFilter {
+    pub tcp: Option<TcpFilter>,
+    pub icmp: Option<IcmpFilter>,
 }
 
 struct TxMeta {
@@ -551,40 +567,122 @@ mod imp {
 
     pub struct RawSocket {
         rx_fd: RawFd,
-        tx_fd: RawFd,
+        tx_tcp: Option<RawFd>,
+        tx_icmp: Option<RawFd>,
         bpf_buf: Vec<u8>,
     }
 
     fn build_filter(f: RxFilter) -> Vec<SockFilter> {
-        // LD H ABS=0x28, LD B ABS=0x30, JEQ K=0x15, RET K=0x06
-        let ldh = |k: u32| SockFilter { code: 0x28, jt: 0, jf: 0, k };
-        let ldb = |k: u32| SockFilter { code: 0x30, jt: 0, jf: 0, k };
-        let jeq = |k: u32, jt: u8, jf: u8| SockFilter { code: 0x15, jt, jf, k };
-        let ret = |k: u32| SockFilter { code: 0x06, jt: 0, jf: 0, k };
-        match f {
-            RxFilter::Server { dport } => vec![
-                ldh(12),
-                jeq(0x0800, 0, 4), // -> reject at 6
-                ldb(23),
-                jeq(6, 0, 2), // -> reject at 6
-                ldh(36),      // dst port
-                jeq(dport as u32, 1, 0), // true -> accept at 7, false -> reject 6
-                ret(0),
-                ret(0x40000),
-            ],
-            RxFilter::Client { sport, dport } => vec![
-                ldh(12),
-                jeq(0x0800, 0, 6), // -> reject at 8
-                ldb(23),
-                jeq(6, 0, 4), // -> reject at 8
-                ldh(36),      // dst port
-                jeq(dport as u32, 0, 2), // false -> reject 8, true -> src check
-                ldh(34),                 // src port
-                jeq(sport as u32, 1, 0), // true -> accept 9, false -> reject 8
-                ret(0),
-                ret(0x40000),
-            ],
+        // Classic BPF opcodes: LD H ABS=0x28, LD W ABS=0x20, LD B ABS=0x30,
+        // JEQ K=0x15, RET K=0x06. Offsets are Ethernet + fixed 20-byte IPv4 header
+        // (same assumption as the previous filter; fastcp never emits IP options).
+        struct Asm {
+            ins: Vec<SockFilter>,
+            labels: Vec<usize>,
+            fixups: Vec<(usize, bool, usize)>,
         }
+        impl Asm {
+            fn new() -> Self {
+                Asm { ins: Vec::new(), labels: Vec::new(), fixups: Vec::new() }
+            }
+            fn label(&mut self) -> usize {
+                self.labels.push(usize::MAX);
+                self.labels.len() - 1
+            }
+            fn bind(&mut self, l: usize) {
+                debug_assert_eq!(self.labels[l], usize::MAX);
+                self.labels[l] = self.ins.len();
+            }
+            fn emit(&mut self, code: u16, k: u32) {
+                self.ins.push(SockFilter { code, jt: 0, jf: 0, k });
+            }
+            fn ldh(&mut self, k: u32) { self.emit(0x28, k); }
+            fn ldw(&mut self, k: u32) { self.emit(0x20, k); }
+            fn ldb(&mut self, k: u32) { self.emit(0x30, k); }
+            fn ret(&mut self, k: u32) { self.emit(0x06, k); }
+            fn jeq(&mut self, k: u32, t: usize, f: usize) {
+                let idx = self.ins.len();
+                self.ins.push(SockFilter { code: 0x15, jt: 0, jf: 0, k });
+                self.fixups.push((idx, true, t));
+                self.fixups.push((idx, false, f));
+            }
+            fn finish(mut self) -> Vec<SockFilter> {
+                for (idx, is_jt, lbl) in self.fixups {
+                    let target = self.labels[lbl];
+                    assert!(target != usize::MAX && target > idx, "BPF label must be bound ahead");
+                    let off = target - (idx + 1);
+                    assert!(off <= u8::MAX as usize, "BPF jump out of range");
+                    if is_jt {
+                        self.ins[idx].jt = off as u8;
+                    } else {
+                        self.ins[idx].jf = off as u8;
+                    }
+                }
+                self.ins
+            }
+        }
+
+        let mut a = Asm::new();
+        let l_eth = a.label();
+        let l_tcp = a.label();
+        let l_icmp = a.label();
+        let l_src = a.label();
+        let l_accept = a.label();
+        let l_reject = a.label();
+
+        a.ldh(12); // EtherType
+        a.jeq(0x0800, l_eth, l_reject);
+        a.bind(l_eth);
+        a.ldb(23); // IPv4 protocol
+        match (f.tcp.is_some(), f.icmp.is_some()) {
+            (true, true) => {
+                let l_not_tcp = a.label();
+                a.jeq(6, l_tcp, l_not_tcp);
+                a.bind(l_not_tcp);
+                a.jeq(1, l_icmp, l_reject);
+            }
+            (true, false) => a.jeq(6, l_tcp, l_reject),
+            (false, true) => a.jeq(1, l_icmp, l_reject),
+            (false, false) => {}
+        }
+        if let Some(tcp) = f.tcp {
+            a.bind(l_tcp);
+            match tcp {
+                TcpFilter::Server { dport } => {
+                    a.ldh(36); // dst port
+                    a.jeq(dport as u32, l_accept, l_reject);
+                }
+                TcpFilter::Client { sport, dport } => {
+                    a.ldh(36);
+                    a.jeq(dport as u32, l_src, l_reject);
+                    a.bind(l_src);
+                    a.ldh(34);
+                    a.jeq(sport as u32, l_accept, l_reject);
+                }
+            }
+        }
+        if let Some(icmp) = f.icmp {
+            let l_body = a.label();
+            a.bind(l_icmp);
+            match icmp {
+                IcmpFilter::Server => {
+                    a.ldb(34); // ICMP type
+                    a.jeq(8, l_accept, l_reject);
+                }
+                IcmpFilter::Client { body } => {
+                    a.ldb(34);
+                    a.jeq(0, l_body, l_reject);
+                    a.bind(l_body);
+                    a.ldw(38); // ICMP rest-of-header: id(16) | seq(16)
+                    a.jeq(body, l_accept, l_reject);
+                }
+            }
+        }
+        a.bind(l_accept);
+        a.ret(0x40000);
+        a.bind(l_reject);
+        a.ret(0);
+        a.finish()
     }
 
     impl RawSocket {
@@ -661,21 +759,54 @@ mod imp {
                 let flags = libc::fcntl(fd, libc::F_GETFL, 0);
                 libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK);
 
-                // macOS overwrites the IP protocol field with the socket protocol (IPPROTO_RAW => 255),
-                // so use IPPROTO_TCP for the raw-IP TX socket.
-                let tx_fd = libc::socket(libc::AF_INET, libc::SOCK_RAW, libc::IPPROTO_TCP);
-                if tx_fd < 0 {
-                    let e = io::Error::last_os_error();
-                    libc::close(fd);
-                    return Err(io::Error::new(e.kind(), format!("tx raw socket: {}", e)));
-                }
+                // macOS overwrites the IP protocol field with the socket protocol
+                // (IPPROTO_RAW => 255), so open one raw-IP TX socket per enabled protocol.
                 // On macOS, raw IP sockets take the IP header by default; setting IP_HDRINCL
-                // makes sendto() fail with EINVAL, so leave it unset.
-                let snd_sz: c_int = SOCKET_BUFFER_BYTES;
-                libc::setsockopt(tx_fd, libc::SOL_SOCKET, libc::SO_SNDBUF, &snd_sz as *const _ as *const c_void, 4);
+                // makes sendto() fail with EINVAL, so leave it unset and send from byte 20.
+                let open_tx = |proto: c_int| -> io::Result<RawFd> {
+                    let tx_fd = libc::socket(libc::AF_INET, libc::SOCK_RAW, proto);
+                    if tx_fd < 0 {
+                        let e = io::Error::last_os_error();
+                        return Err(io::Error::new(e.kind(), format!("tx raw socket proto {}: {}", proto, e)));
+                    }
+                    let snd_sz: c_int = SOCKET_BUFFER_BYTES;
+                    libc::setsockopt(
+                        tx_fd,
+                        libc::SOL_SOCKET,
+                        libc::SO_SNDBUF,
+                        &snd_sz as *const _ as *const c_void,
+                        4,
+                    );
+                    Ok(tx_fd)
+                };
+                let tx_tcp = if filter.tcp.is_some() {
+                    match open_tx(libc::IPPROTO_TCP) {
+                        Ok(f) => Some(f),
+                        Err(e) => {
+                            libc::close(fd);
+                            return Err(e);
+                        }
+                    }
+                } else {
+                    None
+                };
+                let tx_icmp = if filter.icmp.is_some() {
+                    match open_tx(libc::IPPROTO_ICMP) {
+                        Ok(f) => Some(f),
+                        Err(e) => {
+                            if let Some(t) = tx_tcp {
+                                libc::close(t);
+                            }
+                            libc::close(fd);
+                            return Err(e);
+                        }
+                    }
+                } else {
+                    None
+                };
 
                 let bpf_buf = vec![0u8; (actual_blen as usize).max(1 << 16)];
-                Ok(RawSocket { rx_fd: fd, tx_fd, bpf_buf })
+                Ok(RawSocket { rx_fd: fd, tx_tcp, tx_icmp, bpf_buf })
             }
         }
 
@@ -746,7 +877,20 @@ mod imp {
             let mut sent = 0usize;
             let mut stalls = 0u32;
             for m in &batch.meta {
-                let s = m.off as usize + 20; // skip IPv4 header: macOS prepends its own for IPPROTO_TCP raw sockets
+                let start = m.off as usize;
+                if m.len < 20 {
+                    continue;
+                }
+                let proto = batch.data[start + 9];
+                let fd = match proto {
+                    6 => self.tx_tcp,
+                    1 => self.tx_icmp,
+                    _ => continue,
+                };
+                let Some(fd) = fd else {
+                    continue;
+                };
+                let s = start + 20; // skip IPv4 header: macOS prepends its own for raw-IP sockets
                 let l = m.len as usize - 20;
                 let mut sin: libc::sockaddr_in = unsafe { mem::zeroed() };
                 sin.sin_len = mem::size_of::<libc::sockaddr_in>() as u8;
@@ -756,7 +900,7 @@ mod imp {
                 loop {
                     let r = unsafe {
                         libc::sendto(
-                            self.tx_fd,
+                            fd,
                             batch.data[s..].as_ptr() as *const c_void,
                             l,
                             0,
@@ -788,6 +932,141 @@ mod imp {
         }
     }
 
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        const ACCEPT: u32 = 0x40000;
+
+        fn eval(prog: &[SockFilter], pkt: &[u8]) -> u32 {
+            let mut pc = 0usize;
+            let mut a: u32 = 0;
+            loop {
+                let ins = &prog[pc];
+                match ins.code {
+                    0x28 => {
+                        let k = ins.k as usize;
+                        a = u16::from_be_bytes([pkt[k], pkt[k + 1]]) as u32;
+                    }
+                    0x20 => {
+                        let k = ins.k as usize;
+                        a = u32::from_be_bytes([pkt[k], pkt[k + 1], pkt[k + 2], pkt[k + 3]]);
+                    }
+                    0x30 => a = pkt[ins.k as usize] as u32,
+                    0x15 => {
+                        let off = if a == ins.k { ins.jt } else { ins.jf } as usize;
+                        pc += 1 + off;
+                        continue;
+                    }
+                    0x06 => return ins.k,
+                    other => panic!("unexpected BPF opcode {:#x}", other),
+                }
+                pc += 1;
+            }
+        }
+
+        fn frame(proto: u8, sport: u16, dport: u16, icmp_type: u8, body: u32) -> Vec<u8> {
+            let mut p = vec![0u8; 64];
+            p[12..14].copy_from_slice(&0x0800u16.to_be_bytes());
+            p[14] = 0x45;
+            p[14 + 9] = proto;
+            if proto == 1 {
+                p[14 + 20] = icmp_type;
+                p[14 + 24..14 + 28].copy_from_slice(&body.to_be_bytes());
+            } else {
+                p[14 + 20..14 + 22].copy_from_slice(&sport.to_be_bytes());
+                p[14 + 22..14 + 24].copy_from_slice(&dport.to_be_bytes());
+            }
+            p
+        }
+
+        fn build(f: RxFilter) -> Vec<u8> {
+            let prog = build_filter(f);
+            prog.into_iter().map(|i| {
+                let mut v = Vec::with_capacity(8);
+                v.extend_from_slice(&i.code.to_ne_bytes());
+                v.push(i.jt);
+                v.push(i.jf);
+                v.extend_from_slice(&i.k.to_ne_bytes());
+                v
+            }).collect::<Vec<_>>().concat()
+        }
+
+        fn check(f: RxFilter, pkt: &[u8], want: bool) {
+            let prog = build_filter(f);
+            let got = eval(&prog, pkt) == ACCEPT;
+            assert_eq!(got, want);
+        }
+
+        #[test]
+        fn filter_cases() {
+            let tcp_ok = frame(6, 12345, 8080, 0, 0);
+            let tcp_bad_port = frame(6, 12345, 8081, 0, 0);
+            let udp = frame(17, 12345, 8080, 0, 0);
+            let icmp_req = frame(1, 0, 0, 8, 0x1234_5678);
+            let icmp_rep = frame(1, 0, 0, 0, 0x1234_5678);
+            let icmp_rep_other = frame(1, 0, 0, 0, 0x1234_9999);
+            let mut vlan = tcp_ok.clone();
+            vlan[12..14].copy_from_slice(&0x8100u16.to_be_bytes());
+
+            let server_tcp = RxFilter {
+                tcp: Some(TcpFilter::Server { dport: 8080 }),
+                icmp: None,
+            };
+            check(server_tcp, &tcp_ok, true);
+            check(server_tcp, &tcp_bad_port, false);
+            check(server_tcp, &icmp_req, false);
+            check(server_tcp, &udp, false);
+
+            let server_both = RxFilter {
+                tcp: Some(TcpFilter::Server { dport: 8080 }),
+                icmp: Some(IcmpFilter::Server),
+            };
+            check(server_both, &tcp_ok, true);
+            check(server_both, &tcp_bad_port, false);
+            check(server_both, &icmp_req, true);
+            check(server_both, &icmp_rep, false);
+            check(server_both, &udp, false);
+            check(server_both, &vlan, false);
+
+            let server_icmp = RxFilter { tcp: None, icmp: Some(IcmpFilter::Server) };
+            check(server_icmp, &icmp_req, true);
+            check(server_icmp, &tcp_ok, false);
+
+            let client_tcp = RxFilter {
+                tcp: Some(TcpFilter::Client { sport: 8080, dport: 43984 }),
+                icmp: None,
+            };
+            check(client_tcp, &frame(6, 8080, 43984, 0, 0), true);
+            check(client_tcp, &frame(6, 8080, 43985, 0, 0), false);
+            check(client_tcp, &frame(6, 8081, 43984, 0, 0), false);
+            check(client_tcp, &frame(6, 43984, 8080, 0, 0), false);
+
+            let client_icmp = RxFilter {
+                tcp: None,
+                icmp: Some(IcmpFilter::Client { body: 0x1234_5678 }),
+            };
+            check(client_icmp, &icmp_rep, true);
+            check(client_icmp, &icmp_rep_other, false);
+            check(client_icmp, &icmp_req, false);
+            check(client_icmp, &tcp_ok, false);
+        }
+
+        #[test]
+        fn bpf_length_roundtrip() {
+            let prog = build_filter(RxFilter {
+                tcp: Some(TcpFilter::Client { sport: 8080, dport: 1234 }),
+                icmp: Some(IcmpFilter::Client { body: 0xabcd_1234 }),
+            });
+            assert!(prog.len() <= 20);
+            // Build helper touched only for sanity; all instructions must have valid jumps.
+            let bytes = build(RxFilter {
+                tcp: Some(TcpFilter::Client { sport: 8080, dport: 1234 }),
+                icmp: Some(IcmpFilter::Client { body: 0xabcd_1234 }),
+            });
+            assert_eq!(bytes.len(), prog.len() * 8);
+        }
+    }
 }
 
 #[cfg(windows)]

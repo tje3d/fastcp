@@ -14,10 +14,16 @@
 #          an interface name (en0/en5), or a local IPv4 address.
 # Linux:   run as root; dev may be auto (default; interface routed to the server),
 #          an interface name (eth0/wlan0), or a local IPv4 address.
+#
+# mode: tcp (default fake-TCP) or icmp (ICMP echo request/reply transport).
+#   In icmp mode, remote is the server IPv4 address (IPv4:port is also accepted and
+#   the port is ignored; ICMP has no ports). One client process uses one mode.
+#   The server must be started with --mode icmp or --mode both.
 
 key = change-me-to-a-strong-secret
+mode = tcp
 remote = 203.0.113.10:8080
 dev = auto               # auto picks the outbound interface; or e.g. en5 / eth0 / 192.168.1.50
 local = 127.0.0.1:18444
-sport = 24680
+sport = 24680            # fake-TCP source port (ignored in icmp mode)
 stats = true
