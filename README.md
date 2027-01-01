@@ -81,9 +81,9 @@ It was written to remove the CPU and packet-rate bottlenecks of `udp2raw` while 
 |---|---|---|---|
 | **Linux x86_64** | Server + Client | `AF_PACKET` (`SOCK_DGRAM`) RX, `IPPROTO_RAW` + `IP_HDRINCL` TX | Tested (benchmarked) |
 | **macOS arm64** | Client + Server | `/dev/bpf*` RX, `IPPROTO_TCP` raw TX | Tested (benchmarked) |
-| **Windows x86_64** | Client + Server | Embedded **WinDivert 2.2.2** (WFP driver + DLL, auto-extracted) + `GetAdaptersInfo` | Cross-compiled; runtime testing on Windows is welcome |
+| **Windows x86_64** | Client + Server | Embedded **WinDivert 2.2.2** (WFP driver + DLL, auto-extracted) + `GetAdaptersInfo`; built with **MSVC** (`x86_64-pc-windows-msvc`, static CRT) | Cross-compiled; runtime testing on Windows is welcome |
 
-**Windows requirements:** nothing to install — `WinDivert.dll` and `WinDivert64.sys` (signed, unmodified official 2.2.2 binaries) are embedded in `fastcp.exe`, extracted on first run to `%LOCALAPPDATA%\fastcp\windivert-2.2.2\`, and the driver is installed/loaded on demand by `WinDivertOpen()`. Run `fastcp.exe` **as Administrator** — the executable carries a `requireAdministrator` UAC manifest, so simply double-clicking it (or right-click → *Run as administrator*) prompts for elevation; no need to open an Administrator terminal first. No Npcap/WinPcap, SDK, or installer is needed. See [Client on Windows](#client-on-windows) and [Third-Party Notices](#third-party-notices).
+**Windows requirements:** nothing to install — the exe is built with **MSVC (`x86_64-pc-windows-msvc`) and a static CRT** (no VC++ redistributable, no `VCRUNTIME140.dll`/UCRT DLLs), and `WinDivert.dll` and `WinDivert64.sys` (signed, unmodified official 2.2.2 binaries) are embedded in `fastcp.exe`, extracted on first run to `%LOCALAPPDATA%\fastcp\windivert-2.2.2\`, and the driver is installed/loaded on demand by `WinDivertOpen()`. Run `fastcp.exe` **as Administrator** — the executable carries a `requireAdministrator` UAC manifest, so simply double-clicking it (or right-click → *Run as administrator*) prompts for elevation; no need to open an Administrator terminal first. No Npcap/WinPcap, SDK, or installer is needed. See [Client on Windows](#client-on-windows) and [Third-Party Notices](#third-party-notices).
 
 ---
 
@@ -162,9 +162,9 @@ client                                   server
 
    | Platform | Release asset |
    |---|---|
-   | Linux x86_64 | `fastcp-v0.2.1-linux-x86_64.tar.gz` (or raw binary) |
-   | macOS arm64 | `fastcp-v0.2.1-macos-arm64.tar.gz` (or raw binary) |
-   | Windows x86_64 | `fastcp-v0.2.1-windows-x86_64.zip` (contains `fastcp.exe`, `fastcp.conf.example`, WinDivert license/notice) |
+   | Linux x86_64 | `fastcp-v0.2.2-linux-x86_64.tar.gz` (or raw binary) |
+   | macOS arm64 | `fastcp-v0.2.2-macos-arm64.tar.gz` (or raw binary) |
+   | Windows x86_64 | `fastcp-v0.2.2-windows-x86_64.zip` (contains `fastcp.exe`, `fastcp.conf.example`, WinDivert license/notice) |
 
 2. On the **server** (Linux VPS, root), run fastcp pointing at your local UDP service (for example Hysteria2 on `127.0.0.1:8443`).
 3. On the **client**, put `fastcp.conf` next to the executable with the same secret and the server address, then run `fastcp client`.
@@ -332,7 +332,7 @@ stats = true
 
 > **Windows backend (v0.2.0+):** embedded WinDivert 2.2.2 — **no Npcap/WinPcap or separate installer is required**. Since v0.2.1 the exe embeds a `requireAdministrator` manifest (UAC prompt on launch) and, when double-clicked with `fastcp.conf` beside it, starts directly in client mode. The signed `WinDivert.dll` and `WinDivert64.sys` are built into `fastcp.exe` and extracted on first run to `%LOCALAPPDATA%\fastcp\windivert-2.2.2\` (with the LGPL license file). `WinDivertOpen()` installs/loads the driver automatically. **Administrator is required**; until v0.2.0 Windows support used Npcap, which is no longer used.
 
-1. Download `fastcp-v0.2.1-windows-x86_64.zip` from [Releases](https://github.com/tje3d/fastcp/releases/latest) and extract it. You get:
+1. Download `fastcp-v0.2.2-windows-x86_64.zip` from [Releases](https://github.com/tje3d/fastcp/releases/latest) and extract it. You get:
    - `fastcp.exe` (embedded WinDivert 2.2.2, x64)
    - `fastcp.conf.example`
    - `LICENSE`, `LICENSE-WinDivert.txt`, `NOTICE-WinDivert.md`
@@ -377,7 +377,7 @@ stats = true
 
 4. **No firewall rule or Npcap is needed.** WinDivert intercepts and drops the inbound fake-TCP packets before the Windows TCP stack, so Windows never answers with RSTs. Windows Firewall must still allow the chosen fake-TCP port through the network path if outbound/inbound filtering is enforced at the edge (the packets are injected at the network layer).
 
-> **Status note:** the Windows backend is cross-compiled from the same source with the GNU toolchain (`x86_64-pc-windows-gnu`) and imports only standard Windows DLLs (`KERNEL32`, `WS2_32`, UCRT); it has not yet been runtime-tested on a physical Windows machine in the development environment. WinDivert (2.2.2) itself is a mature, signed WFP driver, but if something does not work, run with `FASTCP_DEBUG=1` (`$env:FASTCP_DEBUG=1`) and open an issue with the output. `FASTCP_DEBUG=1` prints the extraction directory, filters, and WinDivert errors. On first run the driver service `WinDivert` is installed automatically; to remove it: `sc.exe stop WinDivert` then `sc.exe delete WinDivert` (or delete the extracted files and reboot).
+> **Status note:** the Windows backend is cross-compiled with **MSVC (`x86_64-pc-windows-msvc`, static CRT)** using `cargo-xwin` + `clang-cl`/`llvm-lib`/`llvm-windres` + `lld-link` (see [Cross-compile for Windows x86_64 with MSVC](#cross-compile-for-windows-x86_64-with-msvc-from-macoslinux)). The resulting PE imports only `KERNEL32.dll`, `WS2_32.dll`, `bcryptprimitives.dll`, `ntdll.dll` and `api-ms-win-core-synch-l1-2-0.dll` (no `VCRUNTIME140.dll`, no UCRT `api-ms-win-crt-*`, no `wpcap.dll`). It has not yet been runtime-tested on a physical Windows machine in the development environment. WinDivert (2.2.2) itself is a mature, signed WFP driver, but if something does not work, run with `FASTCP_DEBUG=1` (`$env:FASTCP_DEBUG=1`) and open an issue with the output. `FASTCP_DEBUG=1` prints the extraction directory, filters, and WinDivert errors. On first run the driver service `WinDivert` is installed automatically; to remove it: `sc.exe stop WinDivert` then `sc.exe delete WinDivert` (or delete the extracted files and reboot).
 
 ### Client on macOS
 
@@ -519,7 +519,7 @@ Other UDP VPNs work the same way: point their client-side server address at fast
 | Client RSS | ~1.0–1.8 MB |
 | Server CPU | ~0–4% at 110–150 Mbps down; 3–6% at 60 Mbps up |
 | Client CPU | ~48–50% at 150 Mbps down; 10–12% at 60 Mbps up |
-| Binary size | Linux ~501 KB (513 KB with current changes) · macOS ~433 KB · Windows ~691 KB (includes embedded WinDivert DLL+SYS ≈ 138 KB) |
+| Binary size | Linux ~501 KB (513 KB with current changes) · macOS ~433 KB · Windows ~663 KB (MSVC static CRT + embedded WinDivert DLL+SYS ≈ 138 KB) |
 
 ### Sustained path shaping (observed)
 
@@ -565,9 +565,27 @@ CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER="$PWD/zigcc-linux.sh" \
 
 Output: `target/x86_64-unknown-linux-gnu/release/fastcp`.
 
-### Cross-compile for Windows x86_64 (from macOS/Linux)
+### Cross-compile for Windows x86_64 with MSVC (from macOS/Linux)
 
-Install the GNU target and a mingw-w64 toolchain — linker and `windres` (on macOS: `brew install mingw-w64`; set `WINDRES=/path/to/x86_64-w64-mingw32-windres` if it is not in `PATH` or `/opt/homebrew/bin`):
+The official Windows release is built with the **MSVC** toolchain (`x86_64-pc-windows-msvc`) and a **static CRT**, the same recipe used for our other Windows Rust apps (`udp2gui`, `dazi`). No MinGW-w64 runtime, no VC++ redistributable and no Npcap are needed on the target machine.
+
+```bash
+./scripts/build-windows.sh
+```
+
+The script installs `cargo-xwin` and the `x86_64-pc-windows-msvc` target if missing, then runs `cargo xwin build --release --locked --target x86_64-pc-windows-msvc` with `RUSTFLAGS="-C target-feature=+crt-static -C link-arg=/ignore:4099"` and packages `dist/fastcp-v0.2.2-windows-x86_64.exe` + `.zip`.
+
+Requirements:
+- `rustup` + `cargo-xwin` (the script installs `cargo-xwin` if missing).
+- LLVM tools: `clang-cl`, `llvm-lib`, `llvm-windres` (`lld-link` is optional; falls back to the Rust toolchain's `rust-lld`). On macOS: `brew install llvm` (tested with `llvm@22`, discovered automatically under `/opt/homebrew/opt/llvm@*/bin`); on Debian/Ubuntu: `apt install clang llvm`.
+- `build.rs` compiles `windows/fastcp.rc` + `windows/fastcp.exe.manifest` with `llvm-windres --target=pe-x86-64` into a COFF resource object and links it into the exe, which gives the `requireAdministrator` UAC manifest. (`WINDRES` overrides the resource compiler; GNU builds use `x86_64-w64-mingw32-windres`.)
+
+Output: `target/x86_64-pc-windows-msvc/release/fastcp.exe` (also packaged into `dist/`).
+
+> **Verified PE properties of the MSVC build:** linker version 14.0, subsystem 6.0, `.rsrc` section containing the `requireAdministrator` manifest, embedded WinDivert 2.2.2 binaries, and imports limited to `KERNEL32.dll`, `WS2_32.dll`, `bcryptprimitives.dll`, `ntdll.dll`, `api-ms-win-core-synch-l1-2-0.dll` (static CRT: no `VCRUNTIME140.dll`, no `api-ms-win-crt-*`, no `wpcap.dll`).
+
+<details>
+<summary>Alternative: MinGW-w64 (x86_64-pc-windows-gnu) — not used for official releases</summary>
 
 ```bash
 rustup target add x86_64-pc-windows-gnu
@@ -576,18 +594,19 @@ CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER=x86_64-w64-mingw32-gcc \
 ```
 
 Output: `target/x86_64-pc-windows-gnu/release/fastcp.exe`.
+`build.rs` uses `x86_64-w64-mingw32-windres` (or `$WINDRES`) for the resource object. GNU builds depend on UCRT runtime DLLs (`api-ms-win-crt-*`) and are kept only as a fallback.
 
-> The Windows binary embeds `third_party/windivert/WinDivert.dll` and `WinDivert64.sys` at compile time (`include_bytes!`) and loads `iphlpapi.dll` dynamically, so no Npcap SDK or import library is required at build time. `build.rs` compiles `windows/fastcp.rc` + `windows/fastcp.exe.manifest` with `windres` and links the resource object, which adds the `requireAdministrator` UAC manifest to `fastcp.exe`. Keep `third_party/windivert/` and `windows/` in the source tree.
+</details>
 
 ### Release artifacts
 
-Version `v0.2.1` artifacts attached to the GitHub Release:
+Version `v0.2.2` artifacts attached to the GitHub Release:
 
 | Asset | Contents |
 |---|---|
-| `fastcp-v0.2.1-linux-x86_64` / `.tar.gz` | Linux binary (+ `fastcp.conf.example`, docs) |
-| `fastcp-v0.2.1-macos-arm64` / `.tar.gz` | macOS arm64 binary (+ docs) |
-| `fastcp-v0.2.1-windows-x86_64.exe` / `.zip` | Windows binary (`fastcp.exe` with embedded WinDivert 2.2.2 + `fastcp.conf.example` + WinDivert license/notice) |
+| `fastcp-v0.2.2-linux-x86_64` / `.tar.gz` | Linux binary (+ `fastcp.conf.example`, docs) |
+| `fastcp-v0.2.2-macos-arm64` / `.tar.gz` | macOS arm64 binary (+ docs) |
+| `fastcp-v0.2.2-windows-x86_64.exe` / `.zip` | MSVC static-CRT Windows binary (`fastcp.exe` with embedded WinDivert 2.2.2 + `fastcp.conf.example` + licenses/notices) |
 | `SHA256SUMS` | SHA-256 checksums for all assets |
 
 ---
@@ -630,7 +649,7 @@ Version `v0.2.1` artifacts attached to the GitHub Release:
 - One UDP target per server instance (`--target`), one fake-TCP port per server process.
 - Linux server requires iptables/nftables rule to suppress kernel RSTs; Windows requires Administrator (embedded WinDivert drops/RST-suppresses automatically; no Npcap); macOS client requires root (`/dev/bpf*`).
 - Payload obfuscation is not implemented: experiments showed TLS-record-looking payloads did not change the path's sustained fake-TCP shaping (~110–113 Mbps). Hysteria2's Salamander obfuscation inside the tunnel is unaffected by this limit.
-- Windows backend (embedded WinDivert 2.2.2, v0.2.0) is cross-compiled and not yet runtime-tested on a Windows host in the development environment.
+- Windows backend (embedded WinDivert 2.2.2, MSVC static CRT since v0.2.2) is cross-compiled and not yet runtime-tested on a Windows host in the development environment.
 - No forward secrecy, per-client keys, or traffic shaping/QoS.
 - `fastcp` is a transport tunnel, not a full VPN; pair it with Hysteria2/WireGuard/etc. for encryption, authentication, and routing policy.
 
