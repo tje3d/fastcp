@@ -6,14 +6,16 @@
 // Administrator). No Npcap, SDK, import library or separate installer is needed.
 //
 // RX: a background thread blocks in WinDivertRecvEx() (batched up to 64 packets)
-// and feeds a queue drained by recv_packets(). Captured inbound packets are
-// dropped by WinDivert, so the Windows TCP stack never sees them and never sends
-// RSTs (no iptables/firewall rule required).
+// and feeds a queue drained by recv_packets(); each push also signals an event
+// waited on (together with per-UDP-socket WSA events) by wait_io() via
+// WaitForMultipleObjects, so inbound tunnel packets wake the main loop
+// immediately. Captured inbound packets are dropped by WinDivert, so the Windows
+// TCP stack never sees them and never sends RSTs (no iptables rule required).
 // TX: WinDivertSendEx() batches outbound injections (up to 255 packets per call)
 // with WINDIVERT_ADDRESS.Outbound = 1. The RX handle filter is inbound-only, so
 // injected outbound packets are never captured by our own RX handle.
 use super::*;
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::ffi::{c_char, c_int, c_void, CString};
 use std::net::UdpSocket;
 use std::os::windows::ffi::OsStrExt;
@@ -40,6 +42,7 @@ extern "system" {
     fn SetEvent(event: Handle) -> Bool;
     fn CloseHandle(h: Handle) -> Bool;
     fn WaitForSingleObject(h: Handle, ms: u32) -> u32;
+    fn WaitForMultipleObjects(n_count: u32, handles: *const Handle, wait_all: Bool, ms: u32) -> u32;
     fn Sleep(ms: u32);
 }
 
@@ -50,10 +53,25 @@ struct WsaPollFd {
     revents: i16,
 }
 
+#[repr(C)]
+struct WsaNetworkEvents {
+    network_events: i32,
+    error_code: [i32; 10],
+}
+
+const FD_READ: c_int = 0x01;
+const FD_CLOSE: c_int = 0x20;
+const WAIT_TIMEOUT: u32 = 0x102;
+const WAIT_FAILED: u32 = u32::MAX;
+
 #[link(name = "ws2_32")]
 extern "system" {
     fn WSAPoll(fds: *mut WsaPollFd, nfds: u32, timeout: c_int) -> c_int;
     fn setsockopt(s: usize, level: c_int, optname: c_int, optval: *const c_char, optlen: c_int) -> c_int;
+    fn WSACreateEvent() -> Handle;
+    fn WSACloseEvent(h: Handle) -> Bool;
+    fn WSAEventSelect(s: usize, h: Handle, network_events: c_int) -> c_int;
+    fn WSAEnumNetworkEvents(s: usize, h: Handle, events: *mut WsaNetworkEvents) -> c_int;
 }
 
 /// Best-effort SO_RCVBUF/SO_SNDBUF tuning for local UDP sockets (Windows defaults are small).
@@ -477,6 +495,8 @@ const RX_BATCH: usize = 64;
 const RX_SLOT: usize = 2048;
 const RX_QUEUE_MAX: usize = 8192;
 const RX_DRAIN_MAX: usize = 512;
+// WaitForMultipleObjects accepts at most 64 handles; one is the WinDivert RX event.
+const MAX_UDP_WAIT: usize = 63;
 
 pub struct RawSocket {
     api: Arc<WdApi>,
@@ -484,6 +504,7 @@ pub struct RawSocket {
     tx: usize,
     queue: Arc<Mutex<VecDeque<Vec<u8>>>>,
     event: usize,
+    udp_events: HashMap<usize, Handle>,
     rx_thread: Option<JoinHandle<()>>,
 }
 
@@ -494,6 +515,12 @@ impl Drop for RawSocket {
         }
         if let Some(t) = self.rx_thread.take() {
             let _ = t.join();
+        }
+        for (fd, ev) in self.udp_events.drain() {
+            unsafe {
+                WSAEventSelect(fd, ptr::null_mut(), 0);
+                WSACloseEvent(ev);
+            }
         }
         unsafe {
             (self.api.close)(self.rx as Handle);
@@ -677,6 +704,7 @@ impl RawSocket {
             tx: tx as usize,
             queue,
             event: event as usize,
+            udp_events: HashMap::new(),
             rx_thread: Some(rx_thread),
         })
     }
@@ -684,6 +712,46 @@ impl RawSocket {
     #[inline]
     fn queue_nonempty(&self) -> bool {
         !self.queue.lock().unwrap().is_empty()
+    }
+
+    /// Keep a WSA event (FD_READ | FD_CLOSE) associated with each currently polled UDP
+    /// socket; unregister/close events for sockets that disappeared (expired sessions).
+    fn sync_udp_events(&mut self, udps: &[&UdpSocket]) -> io::Result<()> {
+        if !self.udp_events.is_empty() {
+            let stale: Vec<usize> = self
+                .udp_events
+                .keys()
+                .copied()
+                .filter(|fd| !udps.iter().any(|u| u.as_raw_socket() as usize == *fd))
+                .collect();
+            for fd in stale {
+                if let Some(ev) = self.udp_events.remove(&fd) {
+                    unsafe {
+                        WSAEventSelect(fd, ptr::null_mut(), 0);
+                        WSACloseEvent(ev);
+                    }
+                }
+            }
+        }
+        for u in udps {
+            let fd = u.as_raw_socket() as usize;
+            if self.udp_events.contains_key(&fd) {
+                continue;
+            }
+            let ev = unsafe { WSACreateEvent() };
+            if ev.is_null() {
+                return Err(io::Error::last_os_error());
+            }
+            if unsafe { WSAEventSelect(fd, ev, FD_READ | FD_CLOSE) } != 0 {
+                let e = io::Error::last_os_error();
+                unsafe {
+                    WSACloseEvent(ev);
+                }
+                return Err(e);
+            }
+            self.udp_events.insert(fd, ev);
+        }
+        Ok(())
     }
 
     pub fn recv_packets<F: FnMut(&[u8])>(&mut self, mut f: F) -> io::Result<usize> {
@@ -774,8 +842,17 @@ impl RawSocket {
     }
 
     /// Wait until RX packets are queued or any UDP socket is readable (or timeout).
-    pub fn wait_io(&self, udps: &[&UdpSocket], timeout_ms: i32) -> io::Result<(bool, Vec<bool>)> {
+    ///
+    /// Event-driven: the WinDivert RX thread signals `self.event` on every queued packet,
+    /// and each local UDP socket has a WSA event (FD_READ) waited on together with it via
+    /// WaitForMultipleObjects. This wakes immediately on either source. The previous
+    /// implementation polled only the UDP sockets with a 2 ms WSAPoll timeout while
+    /// re-checking the RX queue between iterations; Windows quantises that timeout to the
+    /// default ~15.6 ms timer tick, adding ~8-10 ms average latency to inbound tunnel packets.
+    pub fn wait_io(&mut self, udps: &[&UdpSocket], timeout_ms: i32) -> io::Result<(bool, Vec<bool>)> {
+        self.sync_udp_events(udps)?;
         let deadline = Instant::now() + Duration::from_millis(timeout_ms.max(0) as u64);
+        let mut handles: Vec<Handle> = Vec::with_capacity(udps.len().min(MAX_UDP_WAIT) + 1);
         loop {
             let rx_ready = self.queue_nonempty();
             let mut pfds: Vec<WsaPollFd> = udps
@@ -815,8 +892,43 @@ impl RawSocket {
                 unsafe {
                     WaitForSingleObject(self.event as Handle, rem.min(20));
                 }
+            } else if udps.len() <= MAX_UDP_WAIT {
+                handles.clear();
+                handles.push(self.event as Handle);
+                for u in udps {
+                    let fd = u.as_raw_socket() as usize;
+                    let ev = match self.udp_events.get(&fd) {
+                        Some(&ev) => ev,
+                        None => {
+                            return Err(io::Error::new(io::ErrorKind::Other, "UDP wait event not registered"))
+                        }
+                    };
+                    handles.push(ev);
+                }
+                let r = unsafe { WaitForMultipleObjects(handles.len() as u32, handles.as_ptr(), 0, rem) };
+                if r == WAIT_TIMEOUT {
+                    continue;
+                }
+                if r == WAIT_FAILED {
+                    return Err(io::Error::last_os_error());
+                }
+                // Index 0 is the auto-reset RX event (already consumed by the wait).
+                // For a UDP event (index >= 1), enumerate/reset it so it does not stay
+                // signaled; the next loop iteration confirms readiness with WSAPoll(0).
+                let idx = r as usize;
+                if idx >= 1 && idx < handles.len() {
+                    let fd = udps[idx - 1].as_raw_socket() as usize;
+                    if let Some(&ev) = self.udp_events.get(&fd) {
+                        let mut ne = WsaNetworkEvents { network_events: 0, error_code: [0; 10] };
+                        unsafe {
+                            WSAEnumNetworkEvents(fd, ev, &mut ne);
+                        }
+                    }
+                }
             } else {
-                // Short poll for UDP input; RX queue is re-checked each iteration.
+                // More than 63 UDP sessions: WaitForMultipleObjects cannot cover them all.
+                // Fall back to short polling for all sockets; socket events stay registered
+                // and are reset on demand if the count later drops back to <= 63.
                 unsafe {
                     WSAPoll(pfds.as_mut_ptr(), pfds.len() as u32, rem.min(2) as c_int);
                 }
