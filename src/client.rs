@@ -154,6 +154,8 @@ pub fn run(cfg: ClientCfg) -> io::Result<()> {
         libc::setsockopt(udp.as_raw_fd(), libc::SOL_SOCKET, libc::SO_RCVBUF, &sz as *const _ as *const libc::c_void, 4);
         libc::setsockopt(udp.as_raw_fd(), libc::SOL_SOCKET, libc::SO_SNDBUF, &sz as *const _ as *const libc::c_void, 4);
     }
+    #[cfg(windows)]
+    crate::raw::tune_udp(&udp, 8 * 1024 * 1024);
     println!(
         "[fastcp client] local ip {} dev {} fake-tcp sport {} -> {} ; local udp {}",
         local_ip, cfg.dev, sport, remote, cfg.local

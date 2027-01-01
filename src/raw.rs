@@ -1,5 +1,5 @@
 // Raw IPv4/TCP I/O: AF_PACKET RX + raw-IP TX on Linux, BPF RX + raw-IP TX on macOS,
-// Npcap/WinPcap (wpcap.dll) on Windows.
+// embedded WinDivert 2.2.2 (WFP driver + DLL extracted from the binary) on Windows.
 #[cfg(not(windows))]
 use std::ffi::CString;
 use std::io;
@@ -89,8 +89,14 @@ pub fn local_ipv4(iface: &str) -> io::Result<Ipv4Addr> {
     imp::local_ipv4(iface)
 }
 
+/// Increase kernel send/receive buffers on a UDP socket (Windows backend).
+#[cfg(windows)]
+pub fn tune_udp(udp: &std::net::UdpSocket, size: i32) {
+    imp::set_udp_buffers(udp, size);
+}
+
 /// Strip Ethernet (and optional 802.1Q VLAN) header, returning the IPv4 packet.
-#[cfg(any(target_os = "macos", windows))]
+#[cfg(target_os = "macos")]
 #[inline]
 fn strip_ethernet(frame: &[u8]) -> Option<&[u8]> {
     if frame.len() < 34 {

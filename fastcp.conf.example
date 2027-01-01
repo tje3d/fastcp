@@ -4,15 +4,17 @@
 #
 # Format: key = value   (# or ; starts a comment; surrounding quotes are optional)
 #
-# Windows: install Npcap and run as Administrator first.
-#   dev may be an Npcap device name (\Device\NPF_{GUID}) or a substring of the
-#   adapter description, for example "Ethernet", "Wi-Fi", or "Realtek".
+# Windows: run as Administrator. Embedded WinDivert 2.2.2 is extracted and loaded
+#   automatically (no Npcap/installer needed). dev may be:
+#     auto                      -> first IPv4 adapter with a default gateway
+#     <adapter substring>       -> e.g. "Wi-Fi", "Ethernet", "Realtek", "Intel"
+#     <local IPv4 address>      -> e.g. 192.168.1.50 (most deterministic)
 # macOS:   run with sudo; dev is the network interface, e.g. en0 or en5.
 # Linux:   run as root; dev is the network interface, e.g. eth0 or wlan0.
 
 key = change-me-to-a-strong-secret
 remote = 203.0.113.10:8080
-dev = Ethernet
+dev = auto               # Linux/macOS: interface (eth0/en5); Windows: auto, adapter substring, or local IPv4
 local = 127.0.0.1:18444
 sport = 24680
 stats = true

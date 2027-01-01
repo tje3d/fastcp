@@ -7,7 +7,7 @@
 ![Platforms](https://img.shields.io/badge/platform-Linux%20%7C%20macOS%20%7C%20Windows-informational)
 [![Release](https://img.shields.io/github/v/release/tje3d/fastcp)](https://github.com/tje3d/fastcp/releases)
 
-`fastcp` carries UDP datagrams inside IPv4 **fake TCP** packets (raw sockets on Linux/macOS, Npcap on Windows). It is a **transport tunnel**, not a VPN by itself: point any UDP application or VPN (Hysteria2, WireGuard, DNS, game traffic, …) at `fastcp` on the client, and the server forwards those datagrams to a local UDP target such as Hysteria2.
+`fastcp` carries UDP datagrams inside IPv4 **fake TCP** packets (raw sockets on Linux/macOS, embedded WinDivert on Windows). It is a **transport tunnel**, not a VPN by itself: point any UDP application or VPN (Hysteria2, WireGuard, DNS, game traffic, …) at `fastcp` on the client, and the server forwards those datagrams to a local UDP target such as Hysteria2.
 
 It was written to remove the CPU and packet-rate bottlenecks of `udp2raw` while keeping the same fake-TCP transport model.
 
@@ -81,9 +81,9 @@ It was written to remove the CPU and packet-rate bottlenecks of `udp2raw` while 
 |---|---|---|---|
 | **Linux x86_64** | Server + Client | `AF_PACKET` (`SOCK_DGRAM`) RX, `IPPROTO_RAW` + `IP_HDRINCL` TX | Tested (benchmarked) |
 | **macOS arm64** | Client + Server | `/dev/bpf*` RX, `IPPROTO_TCP` raw TX | Tested (benchmarked) |
-| **Windows x86_64** | Client + Server | Npcap/WinPcap (`wpcap.dll`) + `GetAdaptersInfo`/`SendARP` | Cross-compiled; runtime testing on Windows is welcome |
+| **Windows x86_64** | Client + Server | Embedded **WinDivert 2.2.2** (WFP driver + DLL, auto-extracted) + `GetAdaptersInfo` | Cross-compiled; runtime testing on Windows is welcome |
 
-**Windows requirements:** install [Npcap](https://npcap.com) (the `wpcap.dll` API) and run `fastcp.exe` from an **Administrator** terminal. See [Client on Windows](#client-on-windows).
+**Windows requirements:** nothing to install — `WinDivert.dll` and `WinDivert64.sys` (signed, unmodified official 2.2.2 binaries) are embedded in `fastcp.exe`, extracted on first run to `%LOCALAPPDATA%\fastcp\windivert-2.2.2\`, and the driver is installed/loaded on demand by `WinDivertOpen()`. Run `fastcp.exe` from an **Administrator** terminal. No Npcap/WinPcap, SDK, or installer is needed. See [Client on Windows](#client-on-windows) and [Third-Party Notices](#third-party-notices).
 
 ---
 
@@ -152,7 +152,7 @@ client                                   server
 
 - **Linux** — RX: `AF_PACKET` `SOCK_DGRAM` bound to the interface, reading batches with `recvmmsg` (8 MB socket buffer). TX: `AF_INET` `SOCK_RAW` + `IPPROTO_RAW` + `IP_HDRINCL`, sending batches with `sendmmsg`.
 - **macOS** — RX: `/dev/bpf*` in immediate mode with a kernel BPF port filter, multiple records per `read()`, handling macOS's 18-byte BPF record header. TX: `IPPROTO_TCP` raw socket with the kernel prepending the IPv4 header (macOS rewrites the protocol field on `IPPROTO_RAW` sockets).
-- **Windows** — dynamically loads `wpcap.dll` (Npcap/WinPcap) and `iphlpapi.dll` using `LoadLibraryA`/`GetProcAddress`; adapter IPv4/MAC/gateway come from `GetAdaptersInfo`, next-hop MAC resolution from `SendARP`/`GetBestRoute`; packets are sent/received as complete Ethernet frames via `pcap_sendpacket` / `pcap_next_ex`. No import library is needed at build time.
+- **Windows** — **embedded WinDivert 2.2.2**: `WinDivert.dll` and `WinDivert64.sys` are compiled into the executable with `include_bytes!` and extracted to `%LOCALAPPDATA%\fastcp\windivert-2.2.2\`; `WinDivertOpen()` loads the signed WFP driver on demand (Administrator required) and locates the `.sys` next to the DLL. RX runs in a background thread using batched `WinDivertRecvEx` (up to 64 packets per call) into a queue; inbound matching TCP packets are dropped by WinDivert, so the Windows TCP stack never sees them and no firewall rule is needed. TX uses batched `WinDivertSendEx` (up to 255 packets per call) with `WINDIVERT_ADDRESS.Outbound = 1`. Local IPv4 comes from `GetAdaptersInfo` (`iphlpapi.dll`, loaded dynamically); local UDP sockets get larger `SO_RCVBUF`/`SO_SNDBUF` via `setsockopt` (WS2_32). No import library is needed at build time.
 
 ---
 
@@ -162,9 +162,9 @@ client                                   server
 
    | Platform | Release asset |
    |---|---|
-   | Linux x86_64 | `fastcp-v0.1.0-linux-x86_64.tar.gz` (or raw binary) |
-   | macOS arm64 | `fastcp-v0.1.0-macos-arm64.tar.gz` (or raw binary) |
-   | Windows x86_64 | `fastcp-v0.1.0-windows-x86_64.zip` (contains `fastcp.exe` + `fastcp.conf.example`) |
+   | Linux x86_64 | `fastcp-v0.2.0-linux-x86_64.tar.gz` (or raw binary) |
+   | macOS arm64 | `fastcp-v0.2.0-macos-arm64.tar.gz` (or raw binary) |
+   | Windows x86_64 | `fastcp-v0.2.0-windows-x86_64.zip` (contains `fastcp.exe`, `fastcp.conf.example`, WinDivert license/notice) |
 
 2. On the **server** (Linux VPS, root), run fastcp pointing at your local UDP service (for example Hysteria2 on `127.0.0.1:8443`).
 3. On the **client**, put `fastcp.conf` next to the executable with the same secret and the server address, then run `fastcp client`.
@@ -285,7 +285,7 @@ fastcp client --dev IFACE --key SECRET --remote SERVER_IP:PORT [--local 127.0.0.
 
 | Flag | Default | Description |
 |---|---|---|
-| `--dev IFACE` | *required* (or `fastcp.conf`) | Interface (Linux/macOS) or Npcap adapter description/name (Windows). |
+| `--dev IFACE` | *required* (or `fastcp.conf`) | Interface (Linux/macOS). On Windows: `auto`, an adapter description/name substring (e.g. `Wi-Fi`, `Realtek`), or a local IPv4 address. |
 | `--key SECRET`, `-k` | *required* (or `fastcp.conf`) | Must match the server key. |
 | `--remote IP:PORT` | *required* (or `fastcp.conf`) | Server IPv4 address and fake-TCP port. |
 | `--local IP:PORT` | `127.0.0.1:18444` | Local UDP address fastcp listens on for applications. |
@@ -308,7 +308,7 @@ Example `fastcp.conf` (also shipped as `fastcp.conf.example`):
 # Place next to fastcp / fastcp.exe
 key = change-me-to-a-strong-secret
 remote = 203.0.113.10:8080
-dev = Ethernet
+dev = Ethernet          # Linux/macOS interface; on Windows use auto / adapter substring / local IPv4
 local = 127.0.0.1:18444
 sport = 24680
 stats = true
@@ -320,7 +320,7 @@ stats = true
   | Key | Aliases | Value |
   |---|---|---|
   | `key` | `psk`, `secret` | Pre-shared secret (same as server `--key`). |
-  | `dev` | `device`, `iface` | Interface name (Linux/macOS) or Npcap device/adapter substring (Windows). |
+  | `dev` | `device`, `iface` | Interface name (Linux/macOS). On Windows: `auto`, adapter description/name substring, or a local IPv4 address. |
   | `remote` | `server` | `IPV4:PORT` of the fastcp server. |
   | `local` | `listen` | Local UDP listen address, default `127.0.0.1:18444`. |
   | `sport` | — | Optional fixed fake-TCP source port. |
@@ -330,29 +330,31 @@ stats = true
 
 ### Client on Windows
 
-1. Install **Npcap** from <https://npcap.com> (keep the default "Install Npcap in WinPcap API-compatible Mode" option if offered).
-2. Download `fastcp-v0.1.0-windows-x86_64.zip` from Releases and extract it. You get:
-   - `fastcp.exe`
+> **Windows backend (v0.2.0+):** embedded WinDivert 2.2.2 — **no Npcap/WinPcap or separate installer is required**. The signed `WinDivert.dll` and `WinDivert64.sys` are built into `fastcp.exe` and extracted on first run to `%LOCALAPPDATA%\fastcp\windivert-2.2.2\` (with the LGPL license file). `WinDivertOpen()` installs/loads the driver automatically. **Administrator is required**; until v0.2.0 Windows support used Npcap, which is no longer used.
+
+1. Download `fastcp-v0.2.0-windows-x86_64.zip` from [Releases](https://github.com/tje3d/fastcp/releases/latest) and extract it. You get:
+   - `fastcp.exe` (embedded WinDivert 2.2.2, x64)
    - `fastcp.conf.example`
-3. Copy `fastcp.conf.example` to **`fastcp.conf` in the same folder as `fastcp.exe`** and edit it:
+   - `LICENSE`, `LICENSE-WinDivert.txt`, `NOTICE-WinDivert.md`
+2. Copy `fastcp.conf.example` to **`fastcp.conf` in the same folder as `fastcp.exe`** and edit it:
 
    ```ini
    key = YOUR_SECRET_FROM_THE_SERVER
    remote = YOUR_SERVER_IP:8080
-   dev = Ethernet
+   dev = auto
    local = 127.0.0.1:8443
    sport = 24680
    stats = true
    ```
 
    `dev` can be:
-   - a full Npcap device name such as `\Device\NPF_{GUID}`,
-   - a substring of the Npcap device description (usually the adapter name), or
-   - the Windows adapter description/GUID substring, e.g. `Ethernet`, `Wi-Fi`, `Realtek`, `Intel`.
+   - `auto` (or empty) — picks the first non-loopback IPv4 adapter that has a default gateway;
+   - a substring of the adapter description or internal adapter name, e.g. `Wi-Fi`, `Ethernet`, `Realtek`, `Intel`;
+   - an explicit local IPv4 address, e.g. `192.168.1.50` — this is the most deterministic choice on multi-homed machines (VPNs, Hyper-V/WSL virtual adapters, etc.).
 
-   If the name cannot be found or is ambiguous, fastcp prints the available Npcap devices and adapters so you can copy the right one.
+   If the value cannot be found or is ambiguous, fastcp prints the available IPv4 adapters (`description [ip] adapter_name`) so you can copy the right one.
 
-4. Open **PowerShell as Administrator**, `cd` to the folder and run:
+3. Open **PowerShell as Administrator**, `cd` to the folder and run:
 
    ```powershell
    .\fastcp.exe client
@@ -361,10 +363,18 @@ stats = true
    Or pass flags explicitly (they override `fastcp.conf`):
 
    ```powershell
-   .\fastcp.exe client --dev "Ethernet" --key "YOUR_SECRET" --remote 203.0.113.10:8080 --local 127.0.0.1:8443 --stats
+   .\fastcp.exe client --dev auto --key "YOUR_SECRET" --remote 203.0.113.10:8080 --local 127.0.0.1:8443 --stats
    ```
 
-> **Status note:** the Windows backend is cross-compiled from the same source with the GNU toolchain (`x86_64-pc-windows-gnu`) and links only standard Windows DLLs plus `wpcap.dll` loaded dynamically at runtime. It has not yet been runtime-tested on a physical Windows machine in the development environment. If something does not work, run with `FASTCP_DEBUG=1` and open an issue with the output and the device list printed by fastcp.
+   The same binary also runs the server on Windows:
+
+   ```powershell
+   .\fastcp.exe server --dev auto --key "YOUR_SECRET" --port 8080 --target 127.0.0.1:8443 --stats
+   ```
+
+4. **No firewall rule or Npcap is needed.** WinDivert intercepts and drops the inbound fake-TCP packets before the Windows TCP stack, so Windows never answers with RSTs. Windows Firewall must still allow the chosen fake-TCP port through the network path if outbound/inbound filtering is enforced at the edge (the packets are injected at the network layer).
+
+> **Status note:** the Windows backend is cross-compiled from the same source with the GNU toolchain (`x86_64-pc-windows-gnu`) and imports only standard Windows DLLs (`KERNEL32`, `WS2_32`, UCRT); it has not yet been runtime-tested on a physical Windows machine in the development environment. WinDivert (2.2.2) itself is a mature, signed WFP driver, but if something does not work, run with `FASTCP_DEBUG=1` (`$env:FASTCP_DEBUG=1`) and open an issue with the output. `FASTCP_DEBUG=1` prints the extraction directory, filters, and WinDivert errors. On first run the driver service `WinDivert` is installed automatically; to remove it: `sc.exe stop WinDivert` then `sc.exe delete WinDivert` (or delete the extracted files and reboot).
 
 ### Client on macOS
 
@@ -450,7 +460,7 @@ fastcp server --dev eth0 --key 'FASTCP_SECRET' --port 8080 --target 127.0.0.1:84
 ```ini
 key = FASTCP_SECRET
 remote = 203.0.113.10:8080
-dev = Ethernet          # Windows; use en5 / eth0 on macOS / Linux
+dev = Ethernet          # Linux/macOS interface; on Windows use auto / adapter substring / IPv4
 local = 127.0.0.1:8443  # Hysteria2 client will connect here
 stats = true
 ```
@@ -506,7 +516,7 @@ Other UDP VPNs work the same way: point their client-side server address at fast
 | Client RSS | ~1.0–1.8 MB |
 | Server CPU | ~0–4% at 110–150 Mbps down; 3–6% at 60 Mbps up |
 | Client CPU | ~48–50% at 150 Mbps down; 10–12% at 60 Mbps up |
-| Binary size | Linux ~501 KB (513 KB with current changes) · macOS ~433 KB · Windows ~483 KB |
+| Binary size | Linux ~501 KB (513 KB with current changes) · macOS ~433 KB · Windows ~691 KB (includes embedded WinDivert DLL+SYS ≈ 138 KB) |
 
 ### Sustained path shaping (observed)
 
@@ -520,7 +530,7 @@ The tested path gives a fake-TCP flow a short burst (~150–200 Mbps for ~2 s at
 2. **Packet-size cliff** — raw `udp2raw` at 1400 B payload exceeded the safe size on the tested path and collapsed from 143 Mbps (1200 B) to 83 Mbps down and ~0 Mbps up. `fastcp` now caps UDP payloads at 1400 B (outer 1476 B), staying safely below the ~1484–1492 B cliff.
 3. **Tunnel-in-tunnel overhead** — Snell/KCP and Hysteria2/QUIC add their own ACK, retransmit, and congestion-control reactions on top of fake-TCP drops, capping them around 55–60 Mbps inside `udp2raw`; inside `fastcp` with the safe 1400 B cap, Hysteria2 reaches **~85–94 Mbps**.
 
-`fastcp` removes bottlenecks (1) and (2) with batched syscalls (`recvmmsg`/`sendmmsg`, BPF multi-record reads, pcap non-blocking reads), AES-256-GCM using hardware acceleration, keyed-BLAKE3 authentication without extra packets, compact session state, and MTU-safe packet sizing. The remaining ~110–113 Mbps sustained ceiling is the path's fake-TCP shaping on that link, not CPU or fastcp crypto.
+`fastcp` removes bottlenecks (1) and (2) with batched syscalls (`recvmmsg`/`sendmmsg` on Linux, BPF multi-record reads on macOS, batched WinDivert `RecvEx`/`SendEx` on Windows), AES-256-GCM using hardware acceleration, keyed-BLAKE3 authentication without extra packets, compact session state, and MTU-safe packet sizing. The remaining ~110–113 Mbps sustained ceiling is the path's fake-TCP shaping on that link, not CPU or fastcp crypto.
 
 ---
 
@@ -564,17 +574,17 @@ CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER=x86_64-w64-mingw32-gcc \
 
 Output: `target/x86_64-pc-windows-gnu/release/fastcp.exe`.
 
-> The Windows binary dynamically loads `wpcap.dll` and `iphlpapi.dll`, so no Npcap SDK or import library is required at build time.
+> The Windows binary embeds `third_party/windivert/WinDivert.dll` and `WinDivert64.sys` at compile time (`include_bytes!`) and loads `iphlpapi.dll` dynamically, so no Npcap SDK or import library is required at build time. Keep `third_party/windivert/` in the source tree (binaries + `LICENSE` + `NOTICE.md`).
 
 ### Release artifacts
 
-Version `v0.1.2` artifacts attached to the GitHub Release:
+Version `v0.2.0` artifacts attached to the GitHub Release:
 
 | Asset | Contents |
 |---|---|
-| `fastcp-v0.1.2-linux-x86_64` / `.tar.gz` | Linux binary (+ `fastcp.conf.example`, docs) |
-| `fastcp-v0.1.2-macos-arm64` / `.tar.gz` | macOS arm64 binary (+ docs) |
-| `fastcp-v0.1.2-windows-x86_64.exe` / `.zip` | Windows binary (`fastcp.exe` + `fastcp.conf.example`) |
+| `fastcp-v0.2.0-linux-x86_64` / `.tar.gz` | Linux binary (+ `fastcp.conf.example`, docs) |
+| `fastcp-v0.2.0-macos-arm64` / `.tar.gz` | macOS arm64 binary (+ docs) |
+| `fastcp-v0.2.0-windows-x86_64.exe` / `.zip` | Windows binary (`fastcp.exe` with embedded WinDivert 2.2.2 + `fastcp.conf.example` + WinDivert license/notice) |
 | `SHA256SUMS` | SHA-256 checksums for all assets |
 
 ---
@@ -583,17 +593,18 @@ Version `v0.1.2` artifacts attached to the GitHub Release:
 
 | Symptom | Likely cause / fix |
 |---|---|
-| Client prints `no IPv4 address on <dev>` / can't find device | Wrong interface name. On Linux: `ip route get SERVER_IP`; macOS: `route get default`; Windows: use an Npcap device name or adapter substring (`Ethernet`, `Wi-Fi`, adapter description). On Windows, make sure Npcap is installed and you are Administrator. |
+| Client prints `no IPv4 address on <dev>` / `no IPv4 adapter matches` | Wrong interface/adapter selector. On Linux: `ip route get SERVER_IP`; macOS: `route get default`; Windows: use `dev = auto`, an adapter description substring (`Wi-Fi`, `Ethernet`, `Realtek`), or an explicit local IPv4 address from the printed adapter list. |
 | Nothing works, no handshake | Server firewall/security group must allow **TCP `<port>`** (e.g. 8080). Check `iptables -I INPUT -p tcp --dport 8080 -j DROP` (or equivalent nftables rule) exists on the server; without it the kernel sends RSTs. |
 | Handshake works then stalls after ~128 KiB | Make sure you are running a current build (data packets ACK-only, window 64240, cumulative ACKs). The old PSH + small-window framing triggers a middlebox stall on some paths. |
-| Server doesn't see any packets | Wrong interface, raw capture permission (`sudo`/Administrator), or missing Npcap on Windows (`wpcap.dll not found`). Check `FASTCP_DEBUG=1` on the client and `journalctl -u fastcp -f` on the server. |
+| Server doesn't see any packets | Wrong interface/adapter (`--dev`), missing raw-capture permission (`sudo`/Administrator), or on Windows a WinDivert load failure. Check `FASTCP_DEBUG=1` on the client and `journalctl -u fastcp -f` on the server. |
 | Low throughput inside Hysteria2 | Keep inner UDP packets ≤ 1400 B (QUIC/Hysteria2 PMTU enabled handles this when fastcp's cap is 1400 B). In mihomo use integer `up: 50`, `down: 120`–`140` (not `"50 Mbps"` strings and not hundreds of Mbps); do not disable PMTU unless needed. |
 | Throughput collapses to ~60 Mbps with large packets | Outer IPv4 packets near 1500 B exceed a 1492 B path MTU. Use the current build (1400 B payload cap → 1476 B outer); do not raise the payload cap to 1424 B. |
 | Hysteria2 dials time out with `up`/`down` set | mihomo expects integer Mbps values (`up: 50`, `down: 120`), not strings such as `"50 Mbps"`. |
 | Two clients behind the same NAT confuse sessions | Give each client a different `--sport` (or fixed `sport` in `fastcp.conf`). |
-| Windows: `wpcap.dll not found` | Install Npcap from <https://npcap.com> and run as Administrator. |
-| Windows: `device ... is ambiguous` | Use the full Npcap device name from the printed list as `dev`. |
-| `pcap_compile`/`pcap_open_live` permission error (Windows) | Run the terminal as Administrator (Npcap restricts raw access). |
+| Windows: `WinDivertOpen ... Administrator privileges required (error 5)` | Run `fastcp.exe` from an Administrator terminal. |
+| Windows: `cannot create WinDivert directory` / `cannot load embedded WinDivert.dll` | `%LOCALAPPDATA%` is not writable (locked-down profile/AV). Check permissions/antivirus; the files are extracted to `%LOCALAPPDATA%\fastcp\windivert-2.2.2\`. |
+| Windows: `ERROR_DRIVER_BLOCKED (1275)` / `invalid digital signature (577)` / `BFE disabled (1753)` | Blocked by security software/VM policy, driver signature enforcement, or the Base Filtering Engine service is disabled — enable BFE or allow the signed WinDivert driver. |
+| Windows: `adapter ... is ambiguous` | Use an explicit local IPv4 address (e.g. `dev = 192.168.1.50`) or a more specific adapter description from the printed list. |
 | Linux server: kernel sends RST / connection reset | Add the iptables DROP rule above; keep it in `ExecStartPre` of the systemd unit. |
 
 ---
@@ -602,7 +613,7 @@ Version `v0.1.2` artifacts attached to the GitHub Release:
 
 - **Pre-shared key model:** all security derives from the shared `--key`. Use a long random secret (e.g. `openssl rand -hex 24`). Whoever knows the key can use the tunnel; there is no per-user authentication or accounting.
 - **Cryptography:** AES-256-GCM provides confidentiality and integrity per datagram; counters prevent replay (1024-packet window) and are paired with BLAKE3 keyed ISNs for peer authentication. There is **no forward secrecy** (static PSK) — rotate the key if it leaks.
-- **Handshake material excludes IPs** to support NAT, so cookies/ISNs are bound to timestamps and ports only.
+- **Handshake material** excludes IPs and (since v0.1.2, handshake v2) **ports**, so cookies/ISNs and session keys are bound only to the PSK and handshake timestamps. This supports NAT and upstream source-port rewriting; servers still accept legacy v1 (port-bound) clients for backward compatibility, so upgrade all clients to v0.2.0 to get port-independent handshakes.
 - **Privileges:** raw packet I/O requires root/Administrator. Run fastcp on a dedicated host/VM or under a dedicated service account with only the needed capabilities where possible. Do not run untrusted code on a machine whose fastcp key or `/etc/systemd/system/fastcp.service` is readable.
 - **Traffic analysis:** fake TCP makes the flow look like TCP to simple filters, but it is not a guarantee of stealth against deep packet inspection. Use obfuscation at the tunneled protocol layer (e.g. Hysteria2 salamander) if needed.
 - **No reliability or congestion control:** datagrams can be lost under overload; inner protocols must handle retransmission or tolerate loss.
@@ -614,9 +625,9 @@ Version `v0.1.2` artifacts attached to the GitHub Release:
 - IPv4 only; no IPv6 transport or inner-payload parsing (inner UDP payloads are treated as opaque bytes).
 - Inner UDP datagrams larger than **1400 B** are dropped on purpose to keep outer IPv4 packets ≤ 1476 B; configure inner protocols (e.g. Hysteria2 QUIC) to stay within that size.
 - One UDP target per server instance (`--target`), one fake-TCP port per server process.
-- Linux server requires iptables/nftables rule to suppress kernel RSTs; Windows requires Npcap and Administrator; macOS client requires root (`/dev/bpf*`).
+- Linux server requires iptables/nftables rule to suppress kernel RSTs; Windows requires Administrator (embedded WinDivert drops/RST-suppresses automatically; no Npcap); macOS client requires root (`/dev/bpf*`).
 - Payload obfuscation is not implemented: experiments showed TLS-record-looking payloads did not change the path's sustained fake-TCP shaping (~110–113 Mbps). Hysteria2's Salamander obfuscation inside the tunnel is unaffected by this limit.
-- Windows backend is cross-compiled and not yet runtime-tested on a Windows host in the development environment.
+- Windows backend (embedded WinDivert 2.2.2, v0.2.0) is cross-compiled and not yet runtime-tested on a Windows host in the development environment.
 - No forward secrecy, per-client keys, or traffic shaping/QoS.
 - `fastcp` is a transport tunnel, not a full VPN; pair it with Hysteria2/WireGuard/etc. for encryption, authentication, and routing policy.
 
@@ -627,3 +638,8 @@ Version `v0.1.2` artifacts attached to the GitHub Release:
 MIT — see [LICENSE](LICENSE).
 
 Copyright (c) 2027 Moein Porkamel
+
+### Third-Party Notices
+
+- **WinDivert 2.2.2** (`WinDivert.dll`, `WinDivert64.sys`) — Copyright (c) Basil; dual-licensed under **LGPLv3 / GPLv2**. Unmodified official x64 binaries are stored in [`third_party/windivert/`](third_party/windivert/) (see `NOTICE.md`, `LICENSE`, `SHA256SUMS`), embedded into `fastcp.exe`, and extracted alongside the LGPL license to `%LOCALAPPDATA%\fastcp\windivert-2.2.2\`. Source code: <https://github.com/basil00/WinDivert>.
+- No Npcap/WinPcap code or binaries are included or required as of v0.2.0.

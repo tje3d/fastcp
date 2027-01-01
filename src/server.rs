@@ -140,6 +140,7 @@ pub fn run(cfg: ServerCfg) -> io::Result<()> {
         "[fastcp server] {} (dev {}) fake-tcp port {} -> target {}",
         local_ip, cfg.dev, cfg.port, cfg.target
     );
+    #[cfg(not(windows))]
     println!("[fastcp server] NOTE: block kernel TCP RSTs for this port, e.g. iptables -I INPUT -p tcp --dport {} -j DROP", cfg.port);
 
     let mut rx_bytes = 0u64; // client -> server uplink payload bytes
@@ -249,6 +250,8 @@ pub fn run(cfg: ServerCfg) -> io::Result<()> {
                         libc::setsockopt(udp.as_raw_fd(), libc::SOL_SOCKET, libc::SO_RCVBUF, &sz as *const _ as *const libc::c_void, 4);
                         libc::setsockopt(udp.as_raw_fd(), libc::SOL_SOCKET, libc::SO_SNDBUF, &sz as *const _ as *const libc::c_void, 4);
                     }
+                    #[cfg(windows)]
+                    crate::raw::tune_udp(&udp, 4 * 1024 * 1024);
                     queue_synack(&p, isn_s, tsval_s, local_ip, port, &mut batch);
                     let key = session_key(p.src, p.sport);
                     let sess = Session {

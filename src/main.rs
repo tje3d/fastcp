@@ -19,10 +19,12 @@ fn usage() -> ! {
          client mode reads it first (CLI flags override). Format (one per line, # comments):\n\
            key = SECRET\n  remote = 203.0.113.10:8080\n  dev = en5\n  local = 127.0.0.1:18444\n  sport = 24680\n  stats = true\n\
          \n\
-         Both sides need CAP_NET_RAW/root. On the server add: iptables -I INPUT -p tcp --dport PORT -j DROP\n\
-         (and on a Linux client: iptables -I INPUT -p tcp --sport PORT -j DROP) so the kernel does not RST the fake TCP flow.\n\
-         Windows client/server require Npcap (wpcap.dll) + Administrator; --dev can be an Npcap\n\
-         device name, adapter description substring (e.g. \"Ethernet\" / \"Wi-Fi\"), or GUID."
+         Both sides need CAP_NET_RAW/root (Administrator on Windows). On Linux, add\n\
+         iptables -I INPUT -p tcp --dport PORT -j DROP on the server (and --sport PORT on a Linux\n\
+         client) so the kernel does not RST the fake TCP flow.\n\
+         Windows uses embedded WinDivert 2.2.2 (auto-extracted, no Npcap/installer needed; Windows\n\
+         TCP RSTs are dropped by WinDivert automatically). --dev on Windows can be \"auto\", an adapter\n\
+         description/name substring (e.g. \"Ethernet\", \"Wi-Fi\", \"Realtek\"), or a local IPv4 address."
     );
     exit(2);
 }

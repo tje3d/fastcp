@@ -1,25 +1,46 @@
-// Windows backend: Npcap/WinPcap (wpcap.dll) for RX/TX + GetAdaptersInfo/SendARP for
-// local IPv4/MAC and next-hop MAC resolution. All Win32 APIs are loaded dynamically so
-// the binary has no extra import-library dependency besides Npcap at runtime.
+// Windows backend: embedded WinDivert 2.2.2 (WFP driver + DLL).
+//
+// `WinDivert.dll` and `WinDivert64.sys` are compiled into the executable with
+// include_bytes! and extracted to %LOCALAPPDATA%\fastcp\windivert-2.2.2 on first
+// use. WinDivertOpen() auto-installs/loads the signed driver on demand (needs
+// Administrator). No Npcap, SDK, import library or separate installer is needed.
+//
+// RX: a background thread blocks in WinDivertRecvEx() (batched up to 64 packets)
+// and feeds a queue drained by recv_packets(). Captured inbound packets are
+// dropped by WinDivert, so the Windows TCP stack never sees them and never sends
+// RSTs (no iptables/firewall rule required).
+// TX: WinDivertSendEx() batches outbound injections (up to 255 packets per call)
+// with WINDIVERT_ADDRESS.Outbound = 1. The RX handle filter is inbound-only, so
+// injected outbound packets are never captured by our own RX handle.
 use super::*;
-use std::collections::HashMap;
-use std::ffi::{c_char, CStr, CString};
+use std::collections::VecDeque;
+use std::ffi::{c_char, c_int, c_void, CString};
 use std::net::UdpSocket;
-use std::os::raw::{c_int, c_void};
+use std::os::windows::ffi::OsStrExt;
 use std::os::windows::io::AsRawSocket;
+use std::path::{Path, PathBuf};
 use std::ptr;
+use std::sync::{Arc, Mutex};
+use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 type Handle = *mut c_void;
-type Dword = u32;
-type Int = i32;
-type PcapT = c_void;
+type Bool = i32;
+type Uint = u32;
 
+const INVALID_HANDLE_VALUE: Handle = -1isize as Handle;
+
+#[link(name = "kernel32")]
 extern "system" {
-    fn LoadLibraryA(name: *const c_char) -> *mut c_void;
+    fn LoadLibraryW(name: *const u16) -> *mut c_void;
     fn GetProcAddress(module: *mut c_void, name: *const c_char) -> *mut c_void;
-    fn WaitForSingleObject(handle: Handle, ms: Dword) -> Dword;
-    fn Sleep(ms: Dword);
+    fn FreeLibrary(module: *mut c_void) -> Bool;
+    fn GetLastError() -> u32;
+    fn CreateEventW(attrs: *mut c_void, manual_reset: Bool, initial_state: Bool, name: *const u16) -> Handle;
+    fn SetEvent(event: Handle) -> Bool;
+    fn CloseHandle(h: Handle) -> Bool;
+    fn WaitForSingleObject(h: Handle, ms: u32) -> u32;
+    fn Sleep(ms: u32);
 }
 
 #[repr(C)]
@@ -31,131 +52,276 @@ struct WsaPollFd {
 
 #[link(name = "ws2_32")]
 extern "system" {
-    fn WSAPoll(fds: *mut WsaPollFd, nfds: u32, timeout: Int) -> Int;
+    fn WSAPoll(fds: *mut WsaPollFd, nfds: u32, timeout: c_int) -> c_int;
+    fn setsockopt(s: usize, level: c_int, optname: c_int, optval: *const c_char, optlen: c_int) -> c_int;
 }
 
-#[repr(C)]
-struct PcapIf {
-    next: *mut PcapIf,
-    name: *mut c_char,
-    description: *mut c_char,
-    addresses: *mut c_void,
-    flags: u32,
-}
-
-#[repr(C)]
-struct Timeval {
-    tv_sec: i32,
-    tv_usec: i32,
-}
-
-#[repr(C)]
-struct PcapPkthdr {
-    ts: Timeval,
-    caplen: u32,
-    len: u32,
-}
-
-#[repr(C)]
-struct BpfProgram {
-    bf_len: u32,
-    bf_insns: *mut c_void,
-}
-
-type PcapFindAllDevsFn = unsafe extern "system" fn(*mut *mut PcapIf, *mut c_char) -> c_int;
-type PcapFreeAllDevsFn = unsafe extern "system" fn(*mut PcapIf);
-type PcapOpenLiveFn = unsafe extern "system" fn(*const c_char, c_int, c_int, c_int, *mut c_char) -> *mut PcapT;
-type PcapCompileFn = unsafe extern "system" fn(*mut PcapT, *mut BpfProgram, *const c_char, c_int, u32) -> c_int;
-type PcapFreeCodeFn = unsafe extern "system" fn(*mut BpfProgram);
-type PcapSetFilterFn = unsafe extern "system" fn(*mut PcapT, *mut BpfProgram) -> c_int;
-type PcapSetNonBlockFn = unsafe extern "system" fn(*mut PcapT, c_int, *mut c_char) -> c_int;
-type PcapGetEventFn = unsafe extern "system" fn(*mut PcapT) -> Handle;
-type PcapNextExFn = unsafe extern "system" fn(*mut PcapT, *mut *mut PcapPkthdr, *mut *const u8) -> c_int;
-type PcapSendPacketFn = unsafe extern "system" fn(*mut PcapT, *const u8, c_int) -> c_int;
-type PcapCloseFn = unsafe extern "system" fn(*mut PcapT);
-type PcapGetErrFn = unsafe extern "system" fn(*mut PcapT) -> *const c_char;
-type PcapDatalinkFn = unsafe extern "system" fn(*mut PcapT) -> c_int;
-type PcapSetBuffFn = unsafe extern "system" fn(*mut PcapT, c_int) -> c_int;
-type GetAdaptersInfoFn = unsafe extern "system" fn(*mut IpAdapterInfo, *mut u32) -> u32;
-type SendArpFn = unsafe extern "system" fn(u32, u32, *mut u8, *mut u32) -> u32;
-type GetBestRouteFn = unsafe extern "system" fn(u32, u32, *mut MibIpforwardRow) -> u32;
-
-struct Api {
-    _wpcap: *mut c_void,
-    _iphlp: *mut c_void,
-    pcap_findalldevs: PcapFindAllDevsFn,
-    pcap_freealldevs: PcapFreeAllDevsFn,
-    pcap_open_live: PcapOpenLiveFn,
-    pcap_compile: PcapCompileFn,
-    pcap_freecode: PcapFreeCodeFn,
-    pcap_setfilter: PcapSetFilterFn,
-    pcap_setnonblock: PcapSetNonBlockFn,
-    pcap_getevent: PcapGetEventFn,
-    pcap_next_ex: PcapNextExFn,
-    pcap_sendpacket: PcapSendPacketFn,
-    pcap_close: PcapCloseFn,
-    pcap_geterr: PcapGetErrFn,
-    pcap_datalink: PcapDatalinkFn,
-    pcap_setbuff: Option<PcapSetBuffFn>,
-    get_adapters_info: GetAdaptersInfoFn,
-    send_arp: SendArpFn,
-    get_best_route: GetBestRouteFn,
-}
-
-fn load_lib(name: &[u8]) -> io::Result<*mut c_void> {
-    let h = unsafe { LoadLibraryA(name.as_ptr() as *const c_char) };
-    if h.is_null() {
-        Err(io::Error::new(io::ErrorKind::NotFound, format!("cannot load {}", String::from_utf8_lossy(&name[..name.len() - 1]))))
-    } else {
-        Ok(h)
+/// Best-effort SO_RCVBUF/SO_SNDBUF tuning for local UDP sockets (Windows defaults are small).
+pub fn set_udp_buffers(udp: &UdpSocket, size: i32) {
+    const SOL_SOCKET: c_int = 0xffff;
+    const SO_SNDBUF: c_int = 0x1001;
+    const SO_RCVBUF: c_int = 0x1002;
+    let fd = udp.as_raw_socket() as usize;
+    unsafe {
+        setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &size as *const i32 as *const c_char, 4);
+        setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &size as *const i32 as *const c_char, 4);
     }
 }
 
-unsafe fn sym<T: Copy>(lib: *mut c_void, dll: &str, name: &[u8]) -> io::Result<T> {
+// ---------------------------------------------------------------------------
+// Embedded WinDivert binaries (third_party/windivert/)
+// ---------------------------------------------------------------------------
+
+const WD_DLL_BYTES: &[u8] = include_bytes!("../third_party/windivert/WinDivert.dll");
+const WD_SYS_BYTES: &[u8] = include_bytes!("../third_party/windivert/WinDivert64.sys");
+const WD_LICENSE_BYTES: &[u8] = include_bytes!("../third_party/windivert/LICENSE");
+const WD_VERSION_DIR: &str = "windivert-2.2.2";
+
+fn write_embedded(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    if let Ok(meta) = std::fs::metadata(path) {
+        if meta.len() == bytes.len() as u64 {
+            if let Ok(existing) = std::fs::read(path) {
+                if existing == bytes {
+                    return Ok(());
+                }
+            }
+        }
+    }
+    std::fs::write(path, bytes)
+}
+
+fn windivert_dir() -> io::Result<PathBuf> {
+    let base = std::env::var_os("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("TEMP").map(PathBuf::from))
+        .unwrap_or_else(std::env::temp_dir);
+    let dir = base.join("fastcp").join(WD_VERSION_DIR);
+    std::fs::create_dir_all(&dir).map_err(|e| {
+        io::Error::new(e.kind(), format!("cannot create WinDivert directory {}: {}", dir.display(), e))
+    })?;
+    write_embedded(&dir.join("WinDivert.dll"), WD_DLL_BYTES)?;
+    write_embedded(&dir.join("WinDivert64.sys"), WD_SYS_BYTES)?;
+    // LGPL notice accompanies the extracted binaries.
+    let _ = write_embedded(&dir.join("LICENSE-WinDivert.txt"), WD_LICENSE_BYTES);
+    Ok(dir)
+}
+
+fn wide(s: &std::ffi::OsStr) -> Vec<u16> {
+    s.encode_wide().chain(std::iter::once(0)).collect()
+}
+
+// WinDivert API types (WinDivert 2.2.2, include/windivert.h).
+const WD_LAYER_NETWORK: c_int = 0;
+const WD_FLAG_SEND_ONLY: u64 = 0x0008;
+const WD_PARAM_QUEUE_LENGTH: c_int = 0;
+const WD_PARAM_QUEUE_TIME: c_int = 1;
+const WD_PARAM_QUEUE_SIZE: c_int = 2;
+const WD_SHUTDOWN_RECV: c_int = 1;
+
+// Bit layout of WINDIVERT_ADDRESS.bits: Layer:8, Event:8, Sniffed:1, Outbound:1, ...
+const WD_OUTBOUND_BIT: u32 = 1 << 17;
+const WD_ADDR_SIZE: usize = 80;
+const WD_BATCH_MAX: usize = 255;
+
+/// Matches `WINDIVERT_ADDRESS` (sizeof = 80 on x86_64):
+/// INT64 Timestamp; UINT32 Layer:8, Event:8, bits...; UINT32 Reserved2;
+/// union { struct { UINT32 IfIdx; UINT32 SubIfIdx; }; UINT8 Reserved3[64]; }.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct WdAddress {
+    timestamp: i64,
+    bits: u32,
+    reserved2: u32,
+    if_idx: u32,
+    sub_if_idx: u32,
+    reserved3: [u8; 56],
+}
+
+impl Default for WdAddress {
+    fn default() -> Self {
+        // All-zero is a valid inbound NETWORK-layer address with no checksum flags.
+        unsafe { std::mem::zeroed() }
+    }
+}
+
+impl WdAddress {
+    #[inline]
+    fn outbound() -> Self {
+        let mut a = Self::default();
+        a.bits = WD_OUTBOUND_BIT;
+        a
+    }
+}
+
+const _: () = {
+    assert!(std::mem::size_of::<WdAddress>() == WD_ADDR_SIZE);
+    assert!(std::mem::offset_of!(WdAddress, if_idx) == 16);
+};
+
+type WdOpenFn = unsafe extern "system" fn(*const c_char, c_int, i16, u64) -> Handle;
+type WdRecvFn = unsafe extern "system" fn(Handle, *mut c_void, Uint, *mut Uint, *mut WdAddress) -> Bool;
+type WdRecvExFn = unsafe extern "system" fn(
+    Handle,
+    *mut c_void,
+    Uint,
+    *mut Uint,
+    u64,
+    *mut WdAddress,
+    *mut Uint,
+    *mut c_void,
+) -> Bool;
+type WdSendExFn = unsafe extern "system" fn(
+    Handle,
+    *const c_void,
+    Uint,
+    *mut Uint,
+    u64,
+    *const WdAddress,
+    Uint,
+    *mut c_void,
+) -> Bool;
+type WdSetParamFn = unsafe extern "system" fn(Handle, c_int, u64) -> Bool;
+type WdShutdownFn = unsafe extern "system" fn(Handle, c_int) -> Bool;
+type WdCloseFn = unsafe extern "system" fn(Handle) -> Bool;
+
+struct WdApi {
+    lib: Handle,
+    open: WdOpenFn,
+    recv: WdRecvFn,
+    recv_ex: WdRecvExFn,
+    send_ex: WdSendExFn,
+    set_param: WdSetParamFn,
+    shutdown: WdShutdownFn,
+    close: WdCloseFn,
+}
+
+impl Drop for WdApi {
+    fn drop(&mut self) {
+        if !self.lib.is_null() {
+            unsafe {
+                FreeLibrary(self.lib);
+            }
+            self.lib = ptr::null_mut();
+        }
+    }
+}
+
+unsafe fn sym<T: Copy>(lib: Handle, dll: &str, name: &[u8]) -> io::Result<T> {
     let p = GetProcAddress(lib, name.as_ptr() as *const c_char);
     if p.is_null() {
-        Err(io::Error::new(io::ErrorKind::NotFound, format!("{}: missing export {}", dll, String::from_utf8_lossy(&name[..name.len() - 1]))))
+        Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            format!("{}: missing export {}", dll, String::from_utf8_lossy(&name[..name.len() - 1])),
+        ))
     } else {
         Ok(std::mem::transmute_copy::<*mut c_void, T>(&p))
     }
 }
 
-unsafe fn opt_sym<T: Copy>(lib: *mut c_void, name: &[u8]) -> Option<T> {
-    let p = GetProcAddress(lib, name.as_ptr() as *const c_char);
-    if p.is_null() {
-        None
-    } else {
-        Some(std::mem::transmute_copy::<*mut c_void, T>(&p))
+fn load_windivert() -> io::Result<(WdApi, PathBuf)> {
+    let dir = windivert_dir()?;
+    let dll_path = dir.join("WinDivert.dll");
+    let w = wide(dll_path.as_os_str());
+    let lib = unsafe { LoadLibraryW(w.as_ptr()) };
+    if lib.is_null() {
+        let e = io::Error::last_os_error();
+        return Err(io::Error::new(
+            e.kind(),
+            format!("cannot load embedded WinDivert.dll from {}: {}", dll_path.display(), e),
+        ));
+    }
+    let api = unsafe {
+        let r = (|| -> io::Result<WdApi> {
+            Ok(WdApi {
+                lib,
+                open: sym(lib, "WinDivert.dll", b"WinDivertOpen\0")?,
+                recv: sym(lib, "WinDivert.dll", b"WinDivertRecv\0")?,
+                recv_ex: sym(lib, "WinDivert.dll", b"WinDivertRecvEx\0")?,
+                send_ex: sym(lib, "WinDivert.dll", b"WinDivertSendEx\0")?,
+                set_param: sym(lib, "WinDivert.dll", b"WinDivertSetParam\0")?,
+                shutdown: sym(lib, "WinDivert.dll", b"WinDivertShutdown\0")?,
+                close: sym(lib, "WinDivert.dll", b"WinDivertClose\0")?,
+            })
+        })();
+        match r {
+            Ok(a) => a,
+            Err(e) => {
+                FreeLibrary(lib);
+                return Err(e);
+            }
+        }
+    };
+    Ok((api, dir))
+}
+
+fn wd_err(op: &str, code: u32) -> io::Error {
+    let msg = match code {
+        2 => "driver file WinDivert64.sys was not found next to WinDivert.dll".to_string(),
+        5 => "Administrator privileges required - run fastcp from an Administrator terminal".to_string(),
+        87 => "invalid WinDivert filter/layer/flags".to_string(),
+        577 => "WinDivert driver has an invalid digital signature (ERROR_INVALID_IMAGE_HASH)".to_string(),
+        654 => "an incompatible WinDivert driver is already loaded (reboot required)".to_string(),
+        1275 => "WinDivert driver is blocked by security software or unsupported in this VM (ERROR_DRIVER_BLOCKED)".to_string(),
+        1753 => "Base Filtering Engine (BFE) service is disabled; enable it and retry".to_string(),
+        _ => format!("Win32 error {}", code),
+    };
+    io::Error::new(io::ErrorKind::Other, format!("{}: {} (error {})", op, msg, code))
+}
+
+fn open_handle(api: &WdApi, filter: &str, flags: u64) -> io::Result<Handle> {
+    let cf = CString::new(filter).map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "filter contains NUL"))?;
+    let h = unsafe { (api.open)(cf.as_ptr(), WD_LAYER_NETWORK, 0, flags) };
+    if h.is_null() || h == INVALID_HANDLE_VALUE {
+        let code = unsafe { GetLastError() };
+        return Err(wd_err(&format!("WinDivertOpen(\"{}\")", filter), code));
+    }
+    Ok(h)
+}
+
+fn tune_handle(api: &WdApi, h: Handle) {
+    unsafe {
+        // Larger queues smooth scheduling spikes; failures here are harmless.
+        (api.set_param)(h, WD_PARAM_QUEUE_LENGTH, 8192);
+        (api.set_param)(h, WD_PARAM_QUEUE_SIZE, 8 * 1024 * 1024);
+        (api.set_param)(h, WD_PARAM_QUEUE_TIME, 1000);
     }
 }
 
-fn load_api() -> io::Result<Api> {
-    unsafe {
-        let wpcap = load_lib(b"wpcap.dll\0").map_err(|e| {
-            io::Error::new(e.kind(), "wpcap.dll not found - install Npcap (https://npcap.com) or WinPcap first")
-        })?;
-        let iphlp = load_lib(b"iphlpapi.dll\0")?;
-        Ok(Api {
-            _wpcap: wpcap,
-            _iphlp: iphlp,
-            pcap_findalldevs: sym(wpcap, "wpcap.dll", b"pcap_findalldevs\0")?,
-            pcap_freealldevs: sym(wpcap, "wpcap.dll", b"pcap_freealldevs\0")?,
-            pcap_open_live: sym(wpcap, "wpcap.dll", b"pcap_open_live\0")?,
-            pcap_compile: sym(wpcap, "wpcap.dll", b"pcap_compile\0")?,
-            pcap_freecode: sym(wpcap, "wpcap.dll", b"pcap_freecode\0")?,
-            pcap_setfilter: sym(wpcap, "wpcap.dll", b"pcap_setfilter\0")?,
-            pcap_setnonblock: sym(wpcap, "wpcap.dll", b"pcap_setnonblock\0")?,
-            pcap_getevent: sym(wpcap, "wpcap.dll", b"pcap_getevent\0")?,
-            pcap_next_ex: sym(wpcap, "wpcap.dll", b"pcap_next_ex\0")?,
-            pcap_sendpacket: sym(wpcap, "wpcap.dll", b"pcap_sendpacket\0")?,
-            pcap_close: sym(wpcap, "wpcap.dll", b"pcap_close\0")?,
-            pcap_geterr: sym(wpcap, "wpcap.dll", b"pcap_geterr\0")?,
-            pcap_datalink: sym(wpcap, "wpcap.dll", b"pcap_datalink\0")?,
-            pcap_setbuff: opt_sym(wpcap, b"pcap_setbuff\0"),
-            get_adapters_info: sym(iphlp, "iphlpapi.dll", b"GetAdaptersInfo\0")?,
-            send_arp: sym(iphlp, "iphlpapi.dll", b"SendARP\0")?,
-            get_best_route: sym(iphlp, "iphlpapi.dll", b"GetBestRoute\0")?,
-        })
+// ---------------------------------------------------------------------------
+// Local IPv4 resolution (iphlpapi!GetAdaptersInfo)
+// ---------------------------------------------------------------------------
+
+type GetAdaptersInfoFn = unsafe extern "system" fn(*mut IpAdapterInfo, *mut u32) -> u32;
+
+struct IpApi {
+    lib: Handle,
+    get_adapters_info: GetAdaptersInfoFn,
+}
+
+impl Drop for IpApi {
+    fn drop(&mut self) {
+        if !self.lib.is_null() {
+            unsafe {
+                FreeLibrary(self.lib);
+            }
+            self.lib = ptr::null_mut();
+        }
+    }
+}
+
+fn load_iphlp() -> io::Result<IpApi> {
+    let name: Vec<u16> = "iphlpapi.dll\0".encode_utf16().collect();
+    let lib = unsafe { LoadLibraryW(name.as_ptr()) };
+    if lib.is_null() {
+        return Err(io::Error::last_os_error());
+    }
+    let get_adapters_info = unsafe { sym(lib, "iphlpapi.dll", b"GetAdaptersInfo\0") };
+    match get_adapters_info {
+        Ok(f) => Ok(IpApi { lib, get_adapters_info: f }),
+        Err(e) => {
+            unsafe { FreeLibrary(lib) };
+            Err(e)
+        }
     }
 }
 
@@ -173,6 +339,7 @@ struct IpAddrString {
 }
 
 #[repr(C)]
+#[allow(dead_code)]
 struct IpAdapterInfo {
     next: *mut IpAdapterInfo,
     combo_index: u32,
@@ -194,12 +361,6 @@ struct IpAdapterInfo {
     lease_expires: i64,
 }
 
-#[repr(C)]
-struct MibIpforwardRow {
-    data: [u32; 32],
-}
-
-// Compile-time layout checks (C layout verified against mingw-w64 headers for x86_64).
 const _: () = {
     assert!(std::mem::size_of::<IpAdapterInfo>() == 704);
     assert!(std::mem::size_of::<IpAddrString>() == 48);
@@ -209,8 +370,6 @@ const _: () = {
     assert!(std::mem::offset_of!(IpAdapterInfo, address) == 408);
     assert!(std::mem::offset_of!(IpAdapterInfo, ip_address_list) == 440);
     assert!(std::mem::offset_of!(IpAdapterInfo, gateway_list) == 488);
-    assert!(std::mem::size_of::<PcapPkthdr>() == 16);
-    assert!(std::mem::size_of::<BpfProgram>() == 16);
 };
 
 fn c_arr_string(arr: &[c_char]) -> String {
@@ -228,12 +387,10 @@ struct OwnedAdapter {
     adapter_name: String,
     description: String,
     local_ip: Ipv4Addr,
-    mask: Ipv4Addr,
-    mac: [u8; 6],
     gateway: Option<Ipv4Addr>,
 }
 
-fn get_adapters(api: &Api) -> io::Result<Vec<OwnedAdapter>> {
+fn get_adapters(api: &IpApi) -> io::Result<Vec<OwnedAdapter>> {
     let mut size: u32 = 0;
     let r = unsafe { (api.get_adapters_info)(ptr::null_mut(), &mut size) };
     if size == 0 {
@@ -251,17 +408,11 @@ fn get_adapters(api: &Api) -> io::Result<Vec<OwnedAdapter>> {
         let adapter_name = c_arr_string(&a.adapter_name);
         let description = c_arr_string(&a.description);
         let ip_s = c_arr_string(&a.ip_address_list.ip_address);
-        let mask_s = c_arr_string(&a.ip_address_list.ip_mask);
-        if let (Ok(local_ip), Ok(mask)) = (ip_s.parse::<Ipv4Addr>(), mask_s.parse::<Ipv4Addr>()) {
-            if !local_ip.is_unspecified() && !local_ip.is_loopback() && a.address_length as usize <= MAX_ADAPTER_ADDRESS_LENGTH {
-                let alen = a.address_length as usize;
-                let mut mac = [0u8; 6];
-                if alen >= 6 {
-                    mac.copy_from_slice(&a.address[..6]);
-                }
+        if let Ok(local_ip) = ip_s.parse::<Ipv4Addr>() {
+            if !local_ip.is_unspecified() && !local_ip.is_loopback() {
                 let gw_s = c_arr_string(&a.gateway_list.ip_address);
                 let gateway = gw_s.parse::<Ipv4Addr>().ok().filter(|g| !g.is_unspecified());
-                out.push(OwnedAdapter { adapter_name, description, local_ip, mask, mac, gateway });
+                out.push(OwnedAdapter { adapter_name, description, local_ip, gateway });
             }
         }
         cur = a.next;
@@ -269,353 +420,364 @@ fn get_adapters(api: &Api) -> io::Result<Vec<OwnedAdapter>> {
     Ok(out)
 }
 
-struct PcapDev {
-    name: String,
-    desc: String,
-}
-
-fn list_pcap_devs(api: &Api) -> io::Result<Vec<PcapDev>> {
-    let mut alldevs: *mut PcapIf = ptr::null_mut();
-    let mut errbuf = [0 as c_char; 256];
-    let r = unsafe { (api.pcap_findalldevs)(&mut alldevs, errbuf.as_mut_ptr()) };
-    if r != 0 {
-        let msg = unsafe { CStr::from_ptr(errbuf.as_ptr()) }.to_string_lossy().into_owned();
-        return Err(io::Error::new(io::ErrorKind::Other, format!("pcap_findalldevs: {}", msg)));
-    }
-    let mut out = Vec::new();
-    let mut cur = alldevs;
-    while !cur.is_null() {
-        let d = unsafe { &*cur };
-        let name = unsafe { if d.name.is_null() { String::new() } else { CStr::from_ptr(d.name).to_string_lossy().into_owned() } };
-        let desc = unsafe { if d.description.is_null() { String::new() } else { CStr::from_ptr(d.description).to_string_lossy().into_owned() } };
-        if !name.is_empty() {
-            out.push(PcapDev { name, desc });
-        }
-        cur = d.next;
-    }
-    unsafe { (api.pcap_freealldevs)(alldevs) };
-    Ok(out)
-}
-
-struct Resolved {
-    pcap_name: String,
-    local_ip: Ipv4Addr,
-    mac: [u8; 6],
-    gateway: Option<Ipv4Addr>,
-    mask: Ipv4Addr,
-}
-
-fn resolve_dev(api: &Api, iface: &str) -> io::Result<Resolved> {
+pub fn local_ipv4(iface: &str) -> io::Result<Ipv4Addr> {
     let want = iface.trim();
-    if want.is_empty() {
-        return Err(io::Error::new(io::ErrorKind::InvalidInput, "--dev/device name is empty"));
+    // WinDivert works at the IP layer, so an explicit local IPv4 address is enough.
+    if let Ok(ip) = want.parse::<Ipv4Addr>() {
+        return Ok(ip);
+    }
+    let api = load_iphlp()?;
+    let adapters = get_adapters(&api)?;
+    if adapters.is_empty() {
+        return Err(io::Error::new(io::ErrorKind::NotFound, "no non-loopback IPv4 adapter found"));
+    }
+    if want.is_empty() || want.eq_ignore_ascii_case("auto") {
+        if let Some(a) = adapters.iter().find(|a| a.gateway.is_some()) {
+            return Ok(a.local_ip);
+        }
+        return Ok(adapters[0].local_ip);
     }
     let want_l = lc(want);
-    let devs = list_pcap_devs(api)?;
-    if devs.is_empty() {
-        return Err(io::Error::new(io::ErrorKind::NotFound, "Npcap reported no devices (is Npcap installed with driver?)"));
-    }
-    let adapters = get_adapters(api).unwrap_or_default();
-
-    let mut dev_idx: Option<usize> = None;
-    let mut ad_idx: Option<usize> = None;
-
-    // 1) exact pcap device name
-    for (i, d) in devs.iter().enumerate() {
-        if d.name.eq_ignore_ascii_case(want) || d.name.trim_matches('"').eq_ignore_ascii_case(want) {
-            dev_idx = Some(i);
-            break;
-        }
-    }
-    // 2) substring of pcap name/description
-    if dev_idx.is_none() {
-        let cands: Vec<usize> = devs
-            .iter()
-            .enumerate()
-            .filter(|(_, d)| lc(&d.name).contains(&want_l) || lc(&d.desc).contains(&want_l))
-            .map(|(i, _)| i)
-            .collect();
-        if cands.len() == 1 {
-            dev_idx = Some(cands[0]);
-        } else if cands.len() > 1 {
-            let list = cands.iter().map(|&i| format!("  {}  [{}]", devs[i].name, devs[i].desc)).collect::<Vec<_>>().join("\n");
-            return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("device '{}' is ambiguous; matches:\n{}", want, list)));
-        }
-    }
-    // 3) substring of adapter description / GUID
-    if dev_idx.is_none() {
-        let acands: Vec<usize> = adapters
-            .iter()
-            .enumerate()
-            .filter(|(_, a)| lc(&a.description).contains(&want_l) || lc(&a.adapter_name).contains(&want_l))
-            .map(|(i, _)| i)
-            .collect();
-        if acands.len() == 1 {
-            let ai = acands[0];
-            let guid_l = lc(&adapters[ai].adapter_name);
-            let desc_l = lc(&adapters[ai].description);
-            let dcands: Vec<usize> = devs
+    let cands: Vec<&OwnedAdapter> = adapters
+        .iter()
+        .filter(|a| lc(&a.description).contains(&want_l) || lc(&a.adapter_name).contains(&want_l) || a.local_ip.to_string() == want)
+        .collect();
+    match cands.len() {
+        1 => Ok(cands[0].local_ip),
+        0 => {
+            let list = adapters
                 .iter()
-                .enumerate()
-                .filter(|(_, d)| lc(&d.name).contains(&guid_l) || lc(&d.desc) == desc_l)
-                .map(|(i, _)| i)
-                .collect();
-            if dcands.len() == 1 {
-                ad_idx = Some(ai);
-                dev_idx = Some(dcands[0]);
-            } else if dcands.len() > 1 {
-                let list = dcands.iter().map(|&i| format!("  {}  [{}]", devs[i].name, devs[i].desc)).collect::<Vec<_>>().join("\n");
-                return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("adapter '{}' maps to multiple Npcap devices:\n{}", want, list)));
-            }
-        } else if acands.len() > 1 {
-            let list = acands.iter().map(|&i| format!("  {}  [{}]", adapters[i].description, adapters[i].adapter_name)).collect::<Vec<_>>().join("\n");
-            return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("adapter '{}' is ambiguous; matches:\n{}", want, list)));
+                .map(|a| format!("  {}  [{}]  {}", a.description, a.local_ip, a.adapter_name))
+                .collect::<Vec<_>>()
+                .join("\n");
+            Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                format!("no IPv4 adapter matches '{}'. Use dev = auto, an adapter substring, or a local IPv4 address. Adapters:\n{}", want, list),
+            ))
+        }
+        _ => {
+            let list = cands
+                .iter()
+                .map(|a| format!("  {}  [{}]  {}", a.description, a.local_ip, a.adapter_name))
+                .collect::<Vec<_>>()
+                .join("\n");
+            Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("adapter/device '{}' is ambiguous; matches:\n{}", want, list),
+            ))
         }
     }
-    let di = match dev_idx {
-        Some(i) => i,
-        None => {
-            let list = devs.iter().map(|d| format!("  {}  [{}]", d.name, d.desc)).collect::<Vec<_>>().join("\n");
-            return Err(io::Error::new(
-                io::ErrorKind::NotFound,
-                format!("no Npcap device matches '{}'. Use --dev with one of:\n{}", want, list),
-            ));
-        }
-    };
-    let dev = &devs[di];
-    let dev_name_l = lc(&dev.name);
-    let dev_desc_l = lc(&dev.desc);
-
-    let ai = match ad_idx {
-        Some(i) => Some(i),
-        None => adapters
-            .iter()
-            .position(|a| !a.adapter_name.is_empty() && dev_name_l.contains(&lc(&a.adapter_name)))
-            .or_else(|| adapters.iter().position(|a| !a.description.is_empty() && lc(&a.description) == dev_desc_l)),
-    };
-    let ai = match ai {
-        Some(i) => i,
-        None => {
-            let list = adapters.iter().map(|a| format!("  {}  [{}]  {}", a.description, a.local_ip, a.adapter_name)).collect::<Vec<_>>().join("\n");
-            return Err(io::Error::new(
-                io::ErrorKind::NotFound,
-                format!("cannot match Npcap device '{}' to a Windows IPv4 adapter. Adapters:\n{}", dev.name, list),
-            ));
-        }
-    };
-    let a = &adapters[ai];
-    Ok(Resolved {
-        pcap_name: dev.name.clone(),
-        local_ip: a.local_ip,
-        mac: a.mac,
-        gateway: a.gateway,
-        mask: a.mask,
-    })
 }
 
-pub fn local_ipv4(iface: &str) -> io::Result<Ipv4Addr> {
-    let api = load_api()?;
-    Ok(resolve_dev(&api, iface)?.local_ip)
-}
+// ---------------------------------------------------------------------------
+// WinDivert raw socket
+// ---------------------------------------------------------------------------
+
+const RX_BATCH: usize = 64;
+const RX_SLOT: usize = 2048;
+const RX_QUEUE_MAX: usize = 8192;
+const RX_DRAIN_MAX: usize = 512;
 
 pub struct RawSocket {
-    api: Api,
-    handle: *mut PcapT,
-    event: Handle,
-    local_ip: Ipv4Addr,
-    mac: [u8; 6],
-    gateway: Option<Ipv4Addr>,
-    mask: Ipv4Addr,
-    dst_macs: HashMap<Ipv4Addr, [u8; 6]>,
+    api: Arc<WdApi>,
+    rx: usize,
+    tx: usize,
+    queue: Arc<Mutex<VecDeque<Vec<u8>>>>,
+    event: usize,
+    rx_thread: Option<JoinHandle<()>>,
 }
 
 impl Drop for RawSocket {
     fn drop(&mut self) {
-        if !self.handle.is_null() {
-            unsafe { (self.api.pcap_close)(self.handle) };
-            self.handle = ptr::null_mut();
+        unsafe {
+            (self.api.shutdown)(self.rx as Handle, WD_SHUTDOWN_RECV);
+        }
+        if let Some(t) = self.rx_thread.take() {
+            let _ = t.join();
+        }
+        unsafe {
+            (self.api.close)(self.rx as Handle);
+            (self.api.close)(self.tx as Handle);
+            if self.event != 0 {
+                CloseHandle(self.event as Handle);
+            }
+        }
+    }
+}
+
+fn filters_for(filter: RxFilter) -> (String, String) {
+    match filter {
+        // Client: RX = inbound server->client packets (source port = server port,
+        // destination port = local sport); TX = our outbound injected packets.
+        RxFilter::Client { sport, dport } => (
+            format!("inbound and ip and tcp.SrcPort == {} and tcp.DstPort == {}", sport, dport),
+            format!("outbound and ip and tcp.SrcPort == {} and tcp.DstPort == {}", dport, sport),
+        ),
+        // Server: RX = inbound client->server packets (destination port = listen port);
+        // TX = our outbound injected replies.
+        RxFilter::Server { dport } => (
+            format!("inbound and ip and tcp.DstPort == {}", dport),
+            format!("outbound and ip and tcp.SrcPort == {}", dport),
+        ),
+    }
+}
+
+fn push_packet(queue: &Arc<Mutex<VecDeque<Vec<u8>>>>, event: Handle, pkt: Vec<u8>) {
+    {
+        let mut q = queue.lock().unwrap();
+        if q.len() >= RX_QUEUE_MAX {
+            q.pop_front();
+        }
+        q.push_back(pkt);
+    }
+    unsafe {
+        SetEvent(event);
+    }
+}
+
+fn rx_loop(
+    rx: Handle,
+    event: Handle,
+    recv_ex: WdRecvExFn,
+    recv: WdRecvFn,
+    queue: Arc<Mutex<VecDeque<Vec<u8>>>>,
+) {
+    let debug = std::env::var_os("FASTCP_DEBUG").is_some();
+    let mut buf = vec![0u8; RX_BATCH * RX_SLOT];
+    let mut addrs = [WdAddress::default(); RX_BATCH];
+    loop {
+        let mut addr_len: Uint = (RX_BATCH * WD_ADDR_SIZE) as Uint;
+        let mut recv_len: Uint = 0;
+        let ok = unsafe {
+            recv_ex(
+                rx,
+                buf.as_mut_ptr() as *mut c_void,
+                buf.len() as Uint,
+                &mut recv_len,
+                0,
+                addrs.as_mut_ptr(),
+                &mut addr_len,
+                ptr::null_mut(),
+            )
+        };
+        if ok == 0 {
+            let code = unsafe { GetLastError() };
+            if matches!(code, 995 | 6) {
+                // ERROR_OPERATION_ABORTED / ERROR_INVALID_HANDLE: handle shut down.
+                break;
+            }
+            if code == 122 {
+                // ERROR_INSUFFICIENT_BUFFER: rare oversized packet; read one packet with a 64 KiB buffer.
+                let mut big = vec![0u8; 65535];
+                let mut n: Uint = 0;
+                let mut a = WdAddress::default();
+                let r = unsafe { recv(rx, big.as_mut_ptr() as *mut c_void, big.len() as Uint, &mut n, &mut a) };
+                if r != 0 {
+                    if n as usize >= 20 {
+                        big.truncate(n as usize);
+                        push_packet(&queue, event, big);
+                    }
+                } else {
+                    let c2 = unsafe { GetLastError() };
+                    if matches!(c2, 995 | 6) {
+                        break;
+                    }
+                    unsafe { Sleep(1) };
+                }
+                continue;
+            }
+            if debug {
+                eprintln!("[raw win] WinDivertRecvEx failed: error {}", code);
+            }
+            unsafe { Sleep(1) };
+            continue;
+        }
+        let total = (recv_len as usize).min(buf.len());
+        let npkts = (addr_len as usize) / WD_ADDR_SIZE;
+        let mut off = 0usize;
+        let mut pushed = false;
+        for _ in 0..npkts {
+            if off + 20 > total {
+                break;
+            }
+            let ihl = ((buf[off] & 0x0f) as usize) * 4;
+            let tot = u16::from_be_bytes([buf[off + 2], buf[off + 3]]) as usize;
+            if ihl < 20 || tot < ihl || off + tot > total {
+                if debug {
+                    eprintln!("[raw win] malformed batched packet at off {} (ihl {}, tot {}, total {})", off, ihl, tot, total);
+                }
+                break;
+            }
+            let pkt = buf[off..off + tot].to_vec();
+            off += tot;
+            push_packet(&queue, event, pkt);
+            pushed = true;
+        }
+        if !pushed && debug {
+            eprintln!("[raw win] WinDivertRecvEx: {} bytes, {} addrs, no parsable IPv4 packet", total, npkts);
         }
     }
 }
 
 impl RawSocket {
-    pub fn open(iface: &str, filter: RxFilter) -> io::Result<Self> {
-        let api = load_api()?;
-        let res = resolve_dev(&api, iface)?;
-        let c_name = CString::new(res.pcap_name.clone()).map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "bad device name"))?;
-        let mut errbuf = [0 as c_char; 256];
-        let handle = unsafe { (api.pcap_open_live)(c_name.as_ptr(), 65535, 1, 1, errbuf.as_mut_ptr()) };
-        if handle.is_null() {
-            let msg = unsafe { CStr::from_ptr(errbuf.as_ptr()) }.to_string_lossy().into_owned();
-            return Err(io::Error::new(io::ErrorKind::Other, format!("pcap_open_live({}): {}", res.pcap_name, msg)));
+    pub fn open(_iface: &str, filter: RxFilter) -> io::Result<Self> {
+        let (api, dir) = load_windivert()?;
+        let api = Arc::new(api);
+        let debug = std::env::var_os("FASTCP_DEBUG").is_some();
+        let (rx_filter, tx_filter) = filters_for(filter);
+        if debug {
+            eprintln!("[raw win] WinDivert 2.2.2 files: {}", dir.display());
+            eprintln!("[raw win] rx filter: {}", rx_filter);
+            eprintln!("[raw win] tx filter: {}", tx_filter);
         }
-        // optional buffer tuning: pcap_setbuff(handle, 8MB)
-        if let Some(setbuff) = api.pcap_setbuff {
-            unsafe { setbuff(handle, 8 * 1024 * 1024) };
-        }
-        let dlt = unsafe { (api.pcap_datalink)(handle) };
-        if dlt != 1 {
-            unsafe { (api.pcap_close)(handle) };
-            return Err(io::Error::new(io::ErrorKind::Other, format!("unsupported pcap linktype {} on {} (need Ethernet=1)", dlt, res.pcap_name)));
-        }
-        let filter_str = match filter {
-            RxFilter::Server { dport } => format!("ip and tcp and dst port {}", dport),
-            RxFilter::Client { sport, dport } => format!("ip and tcp and src port {} and dst port {}", sport, dport),
+        let rx = open_handle(&api, &rx_filter, 0)?;
+        let tx = match open_handle(&api, &tx_filter, WD_FLAG_SEND_ONLY) {
+            Ok(h) => h,
+            Err(e) => {
+                unsafe {
+                    (api.close)(rx);
+                }
+                return Err(e);
+            }
         };
-        let c_filter = CString::new(filter_str.clone()).unwrap();
-        let mut prog = BpfProgram { bf_len: 0, bf_insns: ptr::null_mut() };
-        if unsafe { (api.pcap_compile)(handle, &mut prog, c_filter.as_ptr(), 1, 0xffff_ffff) } != 0 {
-            let msg = unsafe { CStr::from_ptr((api.pcap_geterr)(handle)).to_string_lossy().into_owned() };
-            unsafe { (api.pcap_close)(handle) };
-            return Err(io::Error::new(io::ErrorKind::Other, format!("pcap_compile('{}'): {}", filter_str, msg)));
-        }
-        let sf = unsafe { (api.pcap_setfilter)(handle, &mut prog) };
-        unsafe { (api.pcap_freecode)(&mut prog) };
-        if sf != 0 {
-            let msg = unsafe { CStr::from_ptr((api.pcap_geterr)(handle)).to_string_lossy().into_owned() };
-            unsafe { (api.pcap_close)(handle) };
-            return Err(io::Error::new(io::ErrorKind::Other, format!("pcap_setfilter: {}", msg)));
-        }
-        if unsafe { (api.pcap_setnonblock)(handle, 1, errbuf.as_mut_ptr()) } != 0 {
-            let msg = unsafe { CStr::from_ptr(errbuf.as_ptr()) }.to_string_lossy().into_owned();
-            unsafe { (api.pcap_close)(handle) };
-            return Err(io::Error::new(io::ErrorKind::Other, format!("pcap_setnonblock: {}", msg)));
-        }
-        let event = unsafe { (api.pcap_getevent)(handle) };
+        tune_handle(&api, rx);
+        tune_handle(&api, tx);
+        let event = unsafe { CreateEventW(ptr::null_mut(), 0, 0, ptr::null()) };
         if event.is_null() {
-            unsafe { (api.pcap_close)(handle) };
-            return Err(io::Error::new(io::ErrorKind::Other, "pcap_getevent returned NULL (Npcap 0.9984+/WinPcap 4.1.1+ required)"));
+            let e = io::Error::last_os_error();
+            unsafe {
+                (api.close)(rx);
+                (api.close)(tx);
+            }
+            return Err(e);
         }
+        let queue: Arc<Mutex<VecDeque<Vec<u8>>>> = Arc::new(Mutex::new(VecDeque::with_capacity(1024)));
+        let q2 = Arc::clone(&queue);
+        let recv_ex = api.recv_ex;
+        let recv = api.recv;
+        let rx_u = rx as usize;
+        let ev_u = event as usize;
+        let spawned = thread::Builder::new()
+            .name("fastcp-windivert-rx".to_string())
+            .spawn(move || rx_loop(rx_u as Handle, ev_u as Handle, recv_ex, recv, q2));
+        let rx_thread = match spawned {
+            Ok(h) => h,
+            Err(e) => {
+                unsafe {
+                    (api.close)(rx);
+                    (api.close)(tx);
+                    CloseHandle(event);
+                }
+                return Err(e);
+            }
+        };
         Ok(RawSocket {
             api,
-            handle,
-            event,
-            local_ip: res.local_ip,
-            mac: res.mac,
-            gateway: res.gateway,
-            mask: res.mask,
-            dst_macs: HashMap::new(),
+            rx: rx as usize,
+            tx: tx as usize,
+            queue,
+            event: event as usize,
+            rx_thread: Some(rx_thread),
         })
     }
 
-    fn pcap_err(&self) -> String {
-        unsafe { CStr::from_ptr((self.api.pcap_geterr)(self.handle)).to_string_lossy().into_owned() }
+    #[inline]
+    fn queue_nonempty(&self) -> bool {
+        !self.queue.lock().unwrap().is_empty()
     }
 
     pub fn recv_packets<F: FnMut(&[u8])>(&mut self, mut f: F) -> io::Result<usize> {
-        let mut count = 0usize;
-        for _ in 0..512 {
-            let mut hdr: *mut PcapPkthdr = ptr::null_mut();
-            let mut data: *const u8 = ptr::null();
-            let r = unsafe { (self.api.pcap_next_ex)(self.handle, &mut hdr, &mut data) };
-            if r == 1 {
-                if !hdr.is_null() && !data.is_null() {
-                    let caplen = unsafe { (*hdr).caplen } as usize;
-                    if caplen >= 34 {
-                        let frame = unsafe { std::slice::from_raw_parts(data, caplen) };
-                        if let Some(ip) = strip_ethernet(frame) {
-                            f(ip);
-                            count += 1;
-                        }
-                    }
+        let mut items: Vec<Vec<u8>> = Vec::new();
+        {
+            let mut q = self.queue.lock().unwrap();
+            let n = q.len().min(RX_DRAIN_MAX);
+            for _ in 0..n {
+                if let Some(p) = q.pop_front() {
+                    items.push(p);
                 }
-            } else if r == 0 || r == -2 {
-                break;
-            } else {
-                let msg = self.pcap_err();
-                return Err(io::Error::new(io::ErrorKind::Other, format!("pcap_next_ex: {}", msg)));
             }
+        }
+        let count = items.len();
+        for p in &items {
+            f(p);
         }
         Ok(count)
     }
 
-    fn next_hop(&self, dst: Ipv4Addr) -> io::Result<Ipv4Addr> {
-        let d = u32::from(dst);
-        let l = u32::from(self.local_ip);
-        let m = u32::from(self.mask);
-        if (d & m) == (l & m) {
-            return Ok(dst);
-        }
-        if let Some(g) = self.gateway {
-            if !g.is_unspecified() {
-                return Ok(g);
-            }
-        }
-        let mut row = MibIpforwardRow { data: [0u32; 32] };
-        let r = unsafe {
-            (self.api.get_best_route)(
-                u32::from_ne_bytes(dst.octets()),
-                u32::from_ne_bytes(self.local_ip.octets()),
-                &mut row,
-            )
-        };
-        if r != 0 {
-            return Err(io::Error::new(io::ErrorKind::Other, format!("GetBestRoute({}) failed: {}", dst, r)));
-        }
-        Ok(Ipv4Addr::from(row.data[3].to_ne_bytes()))
-    }
-
-    fn dst_mac(&mut self, dst: Ipv4Addr) -> io::Result<[u8; 6]> {
-        if let Some(m) = self.dst_macs.get(&dst) {
-            return Ok(*m);
-        }
-        let hop = self.next_hop(dst)?;
-        let mut mac = [0u8; 6];
-        let mut len: u32 = 6;
-        let r = unsafe {
-            (self.api.send_arp)(
-                u32::from_ne_bytes(hop.octets()),
-                u32::from_ne_bytes(self.local_ip.octets()),
-                mac.as_mut_ptr(),
-                &mut len,
-            )
-        };
-        if r != 0 || (len as usize) < 6 {
-            return Err(io::Error::new(io::ErrorKind::Other, format!("SendARP({}) failed: error {}", hop, r)));
-        }
-        self.dst_macs.insert(dst, mac);
-        Ok(mac)
-    }
-
     pub fn send_packets(&mut self, batch: &TxBatch) -> io::Result<usize> {
+        let n = batch.meta.len();
+        if n == 0 {
+            return Ok(0);
+        }
         let mut sent = 0usize;
-        let mut frame = [0u8; 14 + 1500];
-        for m in &batch.meta {
-            let off = m.off as usize;
-            let len = m.len as usize;
-            if len < 20 || len > 1500 || off + len > batch.data.len() {
-                continue;
+        let mut start = 0usize;
+        let mut stalls = 0u32;
+        let mut addrs = [WdAddress::default(); WD_BATCH_MAX];
+        for a in addrs.iter_mut() {
+            *a = WdAddress::outbound();
+        }
+        while start < n {
+            let chunk = (n - start).min(WD_BATCH_MAX);
+            let off = batch.meta[start].off as usize;
+            let last = &batch.meta[start + chunk - 1];
+            let end = last.off as usize + last.len as usize;
+            if off >= end || end > batch.data.len() {
+                break;
             }
-            let dst_mac = self.dst_mac(m.dst)?;
-            frame[0..6].copy_from_slice(&dst_mac);
-            frame[6..12].copy_from_slice(&self.mac);
-            frame[12] = 0x08;
-            frame[13] = 0x00;
-            frame[14..14 + len].copy_from_slice(&batch.data[off..off + len]);
-            let total = 14 + len;
-            let mut stalls = 0u32;
-            loop {
-                let r = unsafe { (self.api.pcap_sendpacket)(self.handle, frame.as_ptr(), total as c_int) };
-                if r == 0 {
-                    sent += 1;
-                    break;
+            let bytes = &batch.data[off..end];
+            let mut send_len: Uint = 0;
+            let ok = unsafe {
+                (self.api.send_ex)(
+                    self.tx as Handle,
+                    bytes.as_ptr() as *const c_void,
+                    bytes.len() as Uint,
+                    &mut send_len,
+                    0,
+                    addrs.as_ptr(),
+                    (chunk * WD_ADDR_SIZE) as Uint,
+                    ptr::null_mut(),
+                )
+            };
+            if ok == 0 {
+                let code = unsafe { GetLastError() };
+                // Queue full / transient resource errors: retry briefly before giving up.
+                if matches!(code, 8 | 105 | 121 | 122 | 232 | 258) {
+                    stalls += 1;
+                    if stalls > 1000 {
+                        return Err(wd_err("WinDivertSendEx", code));
+                    }
+                    unsafe { Sleep(1) };
+                    continue;
                 }
-                stalls += 1;
-                if stalls > 50 {
-                    let msg = self.pcap_err();
-                    return Err(io::Error::new(io::ErrorKind::Other, format!("pcap_sendpacket: {}", msg)));
-                }
-                unsafe { Sleep(1) };
+                return Err(wd_err("WinDivertSendEx", code));
             }
+            stalls = 0;
+            let total_bytes = bytes.len();
+            let got = (send_len as usize).min(total_bytes);
+            let mut k = 0usize;
+            if got == 0 || got >= total_bytes {
+                k = chunk;
+            } else {
+                let mut acc = 0usize;
+                while k < chunk && acc < got {
+                    acc += batch.meta[start + k].len as usize;
+                    k += 1;
+                }
+                if k == 0 {
+                    k = 1;
+                }
+            }
+            sent += k;
+            start += k;
         }
         Ok(sent)
     }
 
-    /// Wait until pcap has packets or any of the UDP sockets is readable (or timeout).
+    /// Wait until RX packets are queued or any UDP socket is readable (or timeout).
     pub fn wait_io(&self, udps: &[&UdpSocket], timeout_ms: i32) -> io::Result<(bool, Vec<bool>)> {
         let deadline = Instant::now() + Duration::from_millis(timeout_ms.max(0) as u64);
         loop {
-            let raw_ready = unsafe { WaitForSingleObject(self.event, 0) == 0 };
+            let rx_ready = self.queue_nonempty();
             let mut pfds: Vec<WsaPollFd> = udps
                 .iter()
                 .map(|u| WsaPollFd { fd: u.as_raw_socket() as usize, events: 0x0100, revents: 0 })
@@ -623,31 +785,41 @@ impl RawSocket {
             let pr = if pfds.is_empty() {
                 0
             } else {
-                unsafe { WSAPoll(pfds.as_mut_ptr(), pfds.len() as u32, 0) }
+                unsafe {
+                    let r = WSAPoll(pfds.as_mut_ptr(), pfds.len() as u32, 0);
+                    if r < 0 {
+                        // Transient WSA error (e.g. WSAEINTR); treat as "no socket ready" and retry.
+                        0
+                    } else {
+                        r
+                    }
+                }
             };
-            if pr < 0 {
-                return Err(io::Error::new(io::ErrorKind::Other, "WSAPoll failed"));
-            }
             let mut ready = vec![false; pfds.len()];
             if pr > 0 {
                 for (i, p) in pfds.iter().enumerate() {
                     ready[i] = p.revents & (0x0100 | 0x0200 | 0x0001 | 0x0002) != 0;
                 }
             }
-            if raw_ready || ready.iter().any(|x| *x) {
-                return Ok((raw_ready, ready));
+            let udp_any = ready.iter().any(|x| *x);
+            if rx_ready || udp_any {
+                return Ok((rx_ready, ready));
             }
             let now = Instant::now();
             if now >= deadline {
                 return Ok((false, ready));
             }
-            let rem = deadline.duration_since(now).as_millis().max(1);
+            let rem = (deadline.duration_since(now).as_millis() as u32).max(1);
             if pfds.is_empty() {
-                let ms = rem.min(20) as u32;
-                unsafe { WaitForSingleObject(self.event, ms) };
+                // No UDP sockets yet (e.g. server waiting for first SYN): sleep on the RX event.
+                unsafe {
+                    WaitForSingleObject(self.event as Handle, rem.min(20));
+                }
             } else {
-                // Wait up to 1 ms for UDP input, then re-check the pcap event.
-                unsafe { WSAPoll(pfds.as_mut_ptr(), pfds.len() as u32, 1) };
+                // Short poll for UDP input; RX queue is re-checked each iteration.
+                unsafe {
+                    WSAPoll(pfds.as_mut_ptr(), pfds.len() as u32, rem.min(2) as c_int);
+                }
             }
         }
     }
