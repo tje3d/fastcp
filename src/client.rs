@@ -198,7 +198,12 @@ pub fn run(cfg: ClientCfg) -> io::Result<()> {
             }
         } else {
             if now.duration_since(conn.last_tx) >= Duration::from_secs(2) {
-                queue_ack(&mut conn, local_ip, remote, now, &mut batch);
+                // Encrypted zero-length data packet instead of a bare ACK-only keepalive:
+                // some Windows firewalls/WFP paths drop payload-less TCP ACKs, which
+                // caused idle Windows clients to hit the 45 s "no inbound traffic" timer.
+                // Peers silently ignore the empty plaintext (backward compatible: old
+                // peers decrypt it, skip the zero-byte UDP send, and refresh last_rx).
+                queue_data(&mut conn, &[], local_ip, remote, now, &mut batch);
             }
             if now.duration_since(conn.last_rx) > Duration::from_secs(45) {
                 println!("[fastcp client] no inbound traffic for 45s, re-handshaking");
@@ -325,15 +330,17 @@ pub fn run(cfg: ClientCfg) -> io::Result<()> {
                     if conn.replay.accept(ctr) {
                         conn.rx_seq = p.seq.wrapping_add(p.payload.len() as u32);
                         conn.last_rx = now;
+                        if plain_len == 0 {
+                            // Encrypted keepalive from the server: refresh last_rx only.
+                            return;
+                        }
                         got_data = true;
                         rx_pkts += 1;
                         rx_bytes += plain_len as u64;
                         stat_rx_p += 1;
                         stat_rx_b += plain_len as u64;
-                        if plain_len > 0 {
-                            if let Some(peer) = last_peer {
-                                let _ = udp.send_to(&tmp[..plain_len], peer);
-                            }
+                        if let Some(peer) = last_peer {
+                            let _ = udp.send_to(&tmp[..plain_len], peer);
                         }
                     }
                 }

@@ -68,7 +68,7 @@ It was written to remove the CPU and packet-rate bottlenecks of `udp2raw` while 
 - **Replay protection** — 1024-packet sliding anti-replay window per direction.
 - **Batched, low-overhead I/O** — Linux `recvmmsg`/`sendmmsg` with AF_PACKET; macOS `/dev/bpf` multi-record reads; ~2 MB memory footprint.
 - **NAT-friendly** — handshake material excludes IP addresses; multiple clients per server; each session gets its own UDP socket to the target.
-- **Keepalive & recovery** — ACK keepalives every 2 s, client re-handshake after 45 s of silence, 60 s server session expiry.
+- **Keepalive & recovery** — keepalives every 2 s, client re-handshake after 45 s of silence, 60 s server session expiry. Since **v0.2.3** keepalives are **encrypted zero-length data packets** (76 B) instead of bare ACK-only packets, because some Windows firewall/WFP paths drop payload-less TCP ACKs (which caused idle Windows clients to hit the 45 s timeout).
 - **Middlebox/DPI-tolerant framing** — data packets use `ACK` only (no `PSH`) and TCP window `64240`; cumulative ACKs are sent for received data. This avoids a flow stall that occurs with `PSH` + small window.
 - **Client config file** — `fastcp.conf` next to the executable is loaded automatically in client mode; CLI flags override it.
 - **Systemd-ready** — the server keeps the kernel from sending TCP RSTs for the fake flow via an iptables DROP rule.
@@ -137,7 +137,7 @@ client                                   server
 ### Data path and TCP behaviour
 
 - Data packets are sent with `ACK` only (no `PSH`) and window `64240`, seq advancing by TCP payload length, ACK equal to the next expected sequence number.
-- After each received batch containing data, the client sends a cumulative ACK-only packet (plus a 2 s keepalive). Sequence numbers and ACK numbers advance normally so stateful middleboxes see a plausible TCP stream.
+- After each received batch containing data, the client sends a cumulative ACK-only packet. Idle keepalives (2 s) are encrypted zero-length data packets (since v0.2.3); both peers silently ignore the empty plaintext without forwarding it to the target. Sequence numbers and ACK numbers advance normally so stateful middleboxes see a plausible TCP stream.
 - **Kernel RST suppression is mandatory.** Because no userspace TCP socket owns the fake port, the OS kernel would answer incoming SYN/data packets with RST. Add an iptables rule:
   ```bash
   iptables -I INPUT -p tcp --dport 8080 -j DROP
@@ -162,9 +162,9 @@ client                                   server
 
    | Platform | Release asset |
    |---|---|
-   | Linux x86_64 | `fastcp-v0.2.2-linux-x86_64.tar.gz` (or raw binary) |
-   | macOS arm64 | `fastcp-v0.2.2-macos-arm64.tar.gz` (or raw binary) |
-   | Windows x86_64 | `fastcp-v0.2.2-windows-x86_64.zip` (contains `fastcp.exe`, `fastcp.conf.example`, WinDivert license/notice) |
+   | Linux x86_64 | `fastcp-v0.2.3-linux-x86_64.tar.gz` (or raw binary) |
+   | macOS arm64 | `fastcp-v0.2.3-macos-arm64.tar.gz` (or raw binary) |
+   | Windows x86_64 | `fastcp-v0.2.3-windows-x86_64.zip` (contains `fastcp.exe`, `fastcp.conf.example`, WinDivert license/notice) |
 
 2. On the **server** (Linux VPS, root), run fastcp pointing at your local UDP service (for example Hysteria2 on `127.0.0.1:8443`).
 3. On the **client**, put `fastcp.conf` next to the executable with the same secret and the server address, then run `fastcp client`.
@@ -332,7 +332,7 @@ stats = true
 
 > **Windows backend (v0.2.0+):** embedded WinDivert 2.2.2 — **no Npcap/WinPcap or separate installer is required**. Since v0.2.1 the exe embeds a `requireAdministrator` manifest (UAC prompt on launch) and, when double-clicked with `fastcp.conf` beside it, starts directly in client mode. The signed `WinDivert.dll` and `WinDivert64.sys` are built into `fastcp.exe` and extracted on first run to `%LOCALAPPDATA%\fastcp\windivert-2.2.2\` (with the LGPL license file). `WinDivertOpen()` installs/loads the driver automatically. **Administrator is required**; until v0.2.0 Windows support used Npcap, which is no longer used.
 
-1. Download `fastcp-v0.2.2-windows-x86_64.zip` from [Releases](https://github.com/tje3d/fastcp/releases/latest) and extract it. You get:
+1. Download `fastcp-v0.2.3-windows-x86_64.zip` from [Releases](https://github.com/tje3d/fastcp/releases/latest) and extract it. You get:
    - `fastcp.exe` (embedded WinDivert 2.2.2, x64)
    - `fastcp.conf.example`
    - `LICENSE`, `LICENSE-WinDivert.txt`, `NOTICE-WinDivert.md`
@@ -377,7 +377,7 @@ stats = true
 
 4. **No firewall rule or Npcap is needed.** WinDivert intercepts and drops the inbound fake-TCP packets before the Windows TCP stack, so Windows never answers with RSTs. Windows Firewall must still allow the chosen fake-TCP port through the network path if outbound/inbound filtering is enforced at the edge (the packets are injected at the network layer).
 
-> **Status note:** the Windows backend is cross-compiled with **MSVC (`x86_64-pc-windows-msvc`, static CRT)** using `cargo-xwin` + `clang-cl`/`llvm-lib`/`llvm-windres` + `lld-link` (see [Cross-compile for Windows x86_64 with MSVC](#cross-compile-for-windows-x86_64-with-msvc-from-macoslinux)). The resulting PE imports only `KERNEL32.dll`, `WS2_32.dll`, `bcryptprimitives.dll`, `ntdll.dll` and `api-ms-win-core-synch-l1-2-0.dll` (no `VCRUNTIME140.dll`, no UCRT `api-ms-win-crt-*`, no `wpcap.dll`). It has not yet been runtime-tested on a physical Windows machine in the development environment. WinDivert (2.2.2) itself is a mature, signed WFP driver, but if something does not work, run with `FASTCP_DEBUG=1` (`$env:FASTCP_DEBUG=1`) and open an issue with the output. `FASTCP_DEBUG=1` prints the extraction directory, filters, and WinDivert errors. On first run the driver service `WinDivert` is installed automatically; to remove it: `sc.exe stop WinDivert` then `sc.exe delete WinDivert` (or delete the extracted files and reboot).
+> **Status note:** the Windows backend is cross-compiled with **MSVC (`x86_64-pc-windows-msvc`, static CRT)** using `cargo-xwin` + `clang-cl`/`llvm-lib`/`llvm-windres` + `lld-link` (see [Cross-compile for Windows x86_64 with MSVC](#cross-compile-for-windows-x86_64-with-msvc-from-macoslinux)). The resulting PE imports only `KERNEL32.dll`, `WS2_32.dll`, `bcryptprimitives.dll`, `ntdll.dll` and `api-ms-win-core-synch-l1-2-0.dll` (no `VCRUNTIME140.dll`, no UCRT `api-ms-win-crt-*`, no `wpcap.dll`). It has not yet been runtime-tested on a physical Windows machine in the development environment. **v0.2.3** makes idle keepalives encrypted zero-length data packets (not bare ACK-only), addressing the Windows-only `no inbound traffic for 45s, re-handshaking` idle disconnects reported on v0.2.x. WinDivert (2.2.2) itself is a mature, signed WFP driver, but if something does not work, run with `FASTCP_DEBUG=1` (`$env:FASTCP_DEBUG=1`) and open an issue with the output. `FASTCP_DEBUG=1` prints the extraction directory, filters, and WinDivert errors. On first run the driver service `WinDivert` is installed automatically; to remove it: `sc.exe stop WinDivert` then `sc.exe delete WinDivert` (or delete the extracted files and reboot).
 
 ### Client on macOS
 
@@ -573,7 +573,7 @@ The official Windows release is built with the **MSVC** toolchain (`x86_64-pc-wi
 ./scripts/build-windows.sh
 ```
 
-The script installs `cargo-xwin` and the `x86_64-pc-windows-msvc` target if missing, then runs `cargo xwin build --release --locked --target x86_64-pc-windows-msvc` with `RUSTFLAGS="-C target-feature=+crt-static -C link-arg=/ignore:4099"` and packages `dist/fastcp-v0.2.2-windows-x86_64.exe` + `.zip`.
+The script installs `cargo-xwin` and the `x86_64-pc-windows-msvc` target if missing, then runs `cargo xwin build --release --locked --target x86_64-pc-windows-msvc` with `RUSTFLAGS="-C target-feature=+crt-static -C link-arg=/ignore:4099"` and packages `dist/fastcp-v0.2.3-windows-x86_64.exe` + `.zip`.
 
 Requirements:
 - `rustup` + `cargo-xwin` (the script installs `cargo-xwin` if missing).
@@ -600,13 +600,13 @@ Output: `target/x86_64-pc-windows-gnu/release/fastcp.exe`.
 
 ### Release artifacts
 
-Version `v0.2.2` artifacts attached to the GitHub Release:
+Version `v0.2.3` artifacts attached to the GitHub Release:
 
 | Asset | Contents |
 |---|---|
-| `fastcp-v0.2.2-linux-x86_64` / `.tar.gz` | Linux binary (+ `fastcp.conf.example`, docs) |
-| `fastcp-v0.2.2-macos-arm64` / `.tar.gz` | macOS arm64 binary (+ docs) |
-| `fastcp-v0.2.2-windows-x86_64.exe` / `.zip` | MSVC static-CRT Windows binary (`fastcp.exe` with embedded WinDivert 2.2.2 + `fastcp.conf.example` + licenses/notices) |
+| `fastcp-v0.2.3-linux-x86_64` / `.tar.gz` | Linux binary (+ `fastcp.conf.example`, docs) |
+| `fastcp-v0.2.3-macos-arm64` / `.tar.gz` | macOS arm64 binary (+ docs) |
+| `fastcp-v0.2.3-windows-x86_64.exe` / `.zip` | MSVC static-CRT Windows binary (`fastcp.exe` with embedded WinDivert 2.2.2 + `fastcp.conf.example` + licenses/notices) |
 | `SHA256SUMS` | SHA-256 checksums for all assets |
 
 ---
@@ -623,6 +623,7 @@ Version `v0.2.2` artifacts attached to the GitHub Release:
 | Throughput collapses to ~60 Mbps with large packets | Outer IPv4 packets near 1500 B exceed a 1492 B path MTU. Use the current build (1400 B payload cap → 1476 B outer); do not raise the payload cap to 1424 B. |
 | Hysteria2 dials time out with `up`/`down` set | mihomo expects integer Mbps values (`up: 50`, `down: 120`), not strings such as `"50 Mbps"`. |
 | Two clients behind the same NAT confuse sessions | Give each client a different `--sport` (or fixed `sport` in `fastcp.conf`). |
+| Windows client disconnects after ~45 s idle: `no inbound traffic for 45s, re-handshaking` | Fixed in **v0.2.3** on both client and server: keepalives are now encrypted zero-length data packets (not bare ACK-only packets, which some Windows firewall/WFP paths drop). Update the server too, since the server sends keepalives. If it still happens, run with `FASTCP_DEBUG=1`: `raw rx 1 packets` every ~2 s means keepalives arrive; no `raw rx` means Windows security software or the network path is dropping the inbound packets. |
 | Windows: `WinDivertOpen ... Administrator privileges required (error 5)` | Run `fastcp.exe` from an Administrator terminal. |
 | Windows: `cannot create WinDivert directory` / `cannot load embedded WinDivert.dll` | `%LOCALAPPDATA%` is not writable (locked-down profile/AV). Check permissions/antivirus; the files are extracted to `%LOCALAPPDATA%\fastcp\windivert-2.2.2\`. |
 | Windows: `ERROR_DRIVER_BLOCKED (1275)` / `invalid digital signature (577)` / `BFE disabled (1753)` | Blocked by security software/VM policy, driver signature enforcement, or the Base Filtering Engine service is disabled — enable BFE or allow the signed WinDivert driver. |

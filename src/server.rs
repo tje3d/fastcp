@@ -69,22 +69,6 @@ fn queue_synack(
     batch.push(p.src, 64, |buf| build_packet(buf, &spec, &[]));
 }
 
-fn queue_ack(s: &mut Session, client_ip: Ipv4Addr, client_port: u16, local_ip: Ipv4Addr, port: u16, now: Instant, batch: &mut TxBatch) {
-    let spec = PacketSpec {
-        src: local_ip,
-        dst: client_ip,
-        sport: port,
-        dport: client_port,
-        seq: s.tx_seq,
-        ack: s.rx_seq,
-        flags: FLAG_ACK,
-        tsval: s.tsval(now),
-        tsecr: s.peer_tsval,
-    };
-    batch.push(client_ip, 52, |buf| build_packet(buf, &spec, &[]));
-    s.last_tx = now;
-}
-
 #[allow(clippy::too_many_arguments)]
 fn queue_data(
     s: &mut Session,
@@ -306,13 +290,17 @@ pub fn run(cfg: ServerCfg) -> io::Result<()> {
                     if sess.replay.accept(ctr) {
                         sess.rx_seq = p.seq.wrapping_add(p.payload.len() as u32);
                         sess.last_activity = now;
+                        if plain_len == 0 {
+                            // Encrypted keepalive from the client (or an old peer's empty
+                            // zero-length datagram): refresh activity, do not forward a
+                            // zero-byte UDP datagram to the target or count it as payload.
+                            return;
+                        }
                         rx_pkts += 1;
                         rx_bytes += plain_len as u64;
                         stat_rx_p += 1;
                         stat_rx_b += plain_len as u64;
-                        if plain_len > 0 {
-                            let _ = sess.udp.send(&tmp[..plain_len]);
-                        }
+                        let _ = sess.udp.send(&tmp[..plain_len]);
                     }
                 }
             })?;
@@ -360,15 +348,23 @@ pub fn run(cfg: ServerCfg) -> io::Result<()> {
         });
         for (key, sess) in sessions.iter_mut() {
             if now.duration_since(sess.last_tx) >= KEEPALIVE_INTERVAL {
-                queue_ack(
+                // Keepalive as an encrypted zero-length data packet (76 B) instead of
+                // a bare ACK-only packet (52 B); bare ACKs are what Windows paths
+                // appear to drop after handshake (client saw "no inbound traffic for 45s").
+                // Do not let outbound keepalives refresh last_activity, otherwise dead
+                // sessions would never hit SESSION_TIMEOUT.
+                let last_activity = sess.last_activity;
+                let _ = queue_data(
                     sess,
                     Ipv4Addr::from((*key >> 16) as u32),
                     (*key & 0xffff) as u16,
                     local_ip,
                     cfg.port,
+                    &[],
                     now,
                     &mut batch,
                 );
+                sess.last_activity = last_activity;
             }
         }
         if !batch.is_empty() {
