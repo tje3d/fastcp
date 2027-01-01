@@ -23,7 +23,9 @@ fn usage() -> ! {
          iptables -I INPUT -p tcp --dport PORT -j DROP on the server (and --sport PORT on a Linux\n\
          client) so the kernel does not RST the fake TCP flow.\n\
          Windows uses embedded WinDivert 2.2.2 (auto-extracted, no Npcap/installer needed; Windows\n\
-         TCP RSTs are dropped by WinDivert automatically). --dev on Windows can be \"auto\", an adapter\n\
+         TCP RSTs are dropped by WinDivert automatically). The exe carries a requireAdministrator\n\
+         manifest (UAC prompt on launch); launching it with no arguments uses client mode when\n\
+         fastcp.conf sits next to it. --dev on Windows can be \"auto\", an adapter\n\
          description/name substring (e.g. \"Ethernet\", \"Wi-Fi\", \"Realtek\"), or a local IPv4 address."
     );
     exit(2);
@@ -108,8 +110,21 @@ fn parse_client_config(
 }
 
 fn main() {
-    let args: Vec<String> = std::env::args().skip(1).collect();
-    if args.is_empty() || args[0] == "-h" || args[0] == "--help" {
+    let mut args: Vec<String> = std::env::args().skip(1).collect();
+    if args.is_empty() {
+        // Bare launch (double-click): behave as `fastcp client` when fastcp.conf sits next to
+        // the executable; otherwise show usage.
+        let has_conf = std::env::current_exe()
+            .ok()
+            .and_then(|exe| exe.parent().map(|dir| dir.join("fastcp.conf").is_file()))
+            .unwrap_or(false);
+        if has_conf {
+            args.push("client".to_string());
+        } else {
+            usage();
+        }
+    }
+    if args[0] == "-h" || args[0] == "--help" {
         usage();
     }
     let mode = args[0].as_str();

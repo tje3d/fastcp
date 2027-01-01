@@ -83,7 +83,7 @@ It was written to remove the CPU and packet-rate bottlenecks of `udp2raw` while 
 | **macOS arm64** | Client + Server | `/dev/bpf*` RX, `IPPROTO_TCP` raw TX | Tested (benchmarked) |
 | **Windows x86_64** | Client + Server | Embedded **WinDivert 2.2.2** (WFP driver + DLL, auto-extracted) + `GetAdaptersInfo` | Cross-compiled; runtime testing on Windows is welcome |
 
-**Windows requirements:** nothing to install — `WinDivert.dll` and `WinDivert64.sys` (signed, unmodified official 2.2.2 binaries) are embedded in `fastcp.exe`, extracted on first run to `%LOCALAPPDATA%\fastcp\windivert-2.2.2\`, and the driver is installed/loaded on demand by `WinDivertOpen()`. Run `fastcp.exe` from an **Administrator** terminal. No Npcap/WinPcap, SDK, or installer is needed. See [Client on Windows](#client-on-windows) and [Third-Party Notices](#third-party-notices).
+**Windows requirements:** nothing to install — `WinDivert.dll` and `WinDivert64.sys` (signed, unmodified official 2.2.2 binaries) are embedded in `fastcp.exe`, extracted on first run to `%LOCALAPPDATA%\fastcp\windivert-2.2.2\`, and the driver is installed/loaded on demand by `WinDivertOpen()`. Run `fastcp.exe` **as Administrator** — the executable carries a `requireAdministrator` UAC manifest, so simply double-clicking it (or right-click → *Run as administrator*) prompts for elevation; no need to open an Administrator terminal first. No Npcap/WinPcap, SDK, or installer is needed. See [Client on Windows](#client-on-windows) and [Third-Party Notices](#third-party-notices).
 
 ---
 
@@ -162,9 +162,9 @@ client                                   server
 
    | Platform | Release asset |
    |---|---|
-   | Linux x86_64 | `fastcp-v0.2.0-linux-x86_64.tar.gz` (or raw binary) |
-   | macOS arm64 | `fastcp-v0.2.0-macos-arm64.tar.gz` (or raw binary) |
-   | Windows x86_64 | `fastcp-v0.2.0-windows-x86_64.zip` (contains `fastcp.exe`, `fastcp.conf.example`, WinDivert license/notice) |
+   | Linux x86_64 | `fastcp-v0.2.1-linux-x86_64.tar.gz` (or raw binary) |
+   | macOS arm64 | `fastcp-v0.2.1-macos-arm64.tar.gz` (or raw binary) |
+   | Windows x86_64 | `fastcp-v0.2.1-windows-x86_64.zip` (contains `fastcp.exe`, `fastcp.conf.example`, WinDivert license/notice) |
 
 2. On the **server** (Linux VPS, root), run fastcp pointing at your local UDP service (for example Hysteria2 on `127.0.0.1:8443`).
 3. On the **client**, put `fastcp.conf` next to the executable with the same secret and the server address, then run `fastcp client`.
@@ -330,9 +330,9 @@ stats = true
 
 ### Client on Windows
 
-> **Windows backend (v0.2.0+):** embedded WinDivert 2.2.2 — **no Npcap/WinPcap or separate installer is required**. The signed `WinDivert.dll` and `WinDivert64.sys` are built into `fastcp.exe` and extracted on first run to `%LOCALAPPDATA%\fastcp\windivert-2.2.2\` (with the LGPL license file). `WinDivertOpen()` installs/loads the driver automatically. **Administrator is required**; until v0.2.0 Windows support used Npcap, which is no longer used.
+> **Windows backend (v0.2.0+):** embedded WinDivert 2.2.2 — **no Npcap/WinPcap or separate installer is required**. Since v0.2.1 the exe embeds a `requireAdministrator` manifest (UAC prompt on launch) and, when double-clicked with `fastcp.conf` beside it, starts directly in client mode. The signed `WinDivert.dll` and `WinDivert64.sys` are built into `fastcp.exe` and extracted on first run to `%LOCALAPPDATA%\fastcp\windivert-2.2.2\` (with the LGPL license file). `WinDivertOpen()` installs/loads the driver automatically. **Administrator is required**; until v0.2.0 Windows support used Npcap, which is no longer used.
 
-1. Download `fastcp-v0.2.0-windows-x86_64.zip` from [Releases](https://github.com/tje3d/fastcp/releases/latest) and extract it. You get:
+1. Download `fastcp-v0.2.1-windows-x86_64.zip` from [Releases](https://github.com/tje3d/fastcp/releases/latest) and extract it. You get:
    - `fastcp.exe` (embedded WinDivert 2.2.2, x64)
    - `fastcp.conf.example`
    - `LICENSE`, `LICENSE-WinDivert.txt`, `NOTICE-WinDivert.md`
@@ -354,7 +354,10 @@ stats = true
 
    If the value cannot be found or is ambiguous, fastcp prints the available IPv4 adapters (`description [ip] adapter_name`) so you can copy the right one.
 
-3. Open **PowerShell as Administrator**, `cd` to the folder and run:
+3. Run it (no separate "open PowerShell as Administrator" step needed: the exe requests UAC elevation via its manifest):
+   - **Easiest:** double-click `fastcp.exe`. Because `fastcp.conf` is beside it, the exe asks for Administrator (UAC) and starts in **client mode** using that config.
+   - Or right-click `fastcp.exe` → **Run as administrator** (same effect; any mode).
+   - Or from any terminal / PowerShell:
 
    ```powershell
    .\fastcp.exe client
@@ -564,7 +567,7 @@ Output: `target/x86_64-unknown-linux-gnu/release/fastcp`.
 
 ### Cross-compile for Windows x86_64 (from macOS/Linux)
 
-Install the GNU target and a mingw-w64 linker (on macOS: `brew install mingw-w64`):
+Install the GNU target and a mingw-w64 toolchain — linker and `windres` (on macOS: `brew install mingw-w64`; set `WINDRES=/path/to/x86_64-w64-mingw32-windres` if it is not in `PATH` or `/opt/homebrew/bin`):
 
 ```bash
 rustup target add x86_64-pc-windows-gnu
@@ -574,17 +577,17 @@ CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER=x86_64-w64-mingw32-gcc \
 
 Output: `target/x86_64-pc-windows-gnu/release/fastcp.exe`.
 
-> The Windows binary embeds `third_party/windivert/WinDivert.dll` and `WinDivert64.sys` at compile time (`include_bytes!`) and loads `iphlpapi.dll` dynamically, so no Npcap SDK or import library is required at build time. Keep `third_party/windivert/` in the source tree (binaries + `LICENSE` + `NOTICE.md`).
+> The Windows binary embeds `third_party/windivert/WinDivert.dll` and `WinDivert64.sys` at compile time (`include_bytes!`) and loads `iphlpapi.dll` dynamically, so no Npcap SDK or import library is required at build time. `build.rs` compiles `windows/fastcp.rc` + `windows/fastcp.exe.manifest` with `windres` and links the resource object, which adds the `requireAdministrator` UAC manifest to `fastcp.exe`. Keep `third_party/windivert/` and `windows/` in the source tree.
 
 ### Release artifacts
 
-Version `v0.2.0` artifacts attached to the GitHub Release:
+Version `v0.2.1` artifacts attached to the GitHub Release:
 
 | Asset | Contents |
 |---|---|
-| `fastcp-v0.2.0-linux-x86_64` / `.tar.gz` | Linux binary (+ `fastcp.conf.example`, docs) |
-| `fastcp-v0.2.0-macos-arm64` / `.tar.gz` | macOS arm64 binary (+ docs) |
-| `fastcp-v0.2.0-windows-x86_64.exe` / `.zip` | Windows binary (`fastcp.exe` with embedded WinDivert 2.2.2 + `fastcp.conf.example` + WinDivert license/notice) |
+| `fastcp-v0.2.1-linux-x86_64` / `.tar.gz` | Linux binary (+ `fastcp.conf.example`, docs) |
+| `fastcp-v0.2.1-macos-arm64` / `.tar.gz` | macOS arm64 binary (+ docs) |
+| `fastcp-v0.2.1-windows-x86_64.exe` / `.zip` | Windows binary (`fastcp.exe` with embedded WinDivert 2.2.2 + `fastcp.conf.example` + WinDivert license/notice) |
 | `SHA256SUMS` | SHA-256 checksums for all assets |
 
 ---

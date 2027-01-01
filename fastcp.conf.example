@@ -4,8 +4,9 @@
 #
 # Format: key = value   (# or ; starts a comment; surrounding quotes are optional)
 #
-# Windows: run as Administrator. Embedded WinDivert 2.2.2 is extracted and loaded
-#   automatically (no Npcap/installer needed). dev may be:
+# Windows: the exe requests Administrator via UAC automatically (just double-click it with
+#   this fastcp.conf beside it to start in client mode). Embedded WinDivert 2.2.2 is
+#   extracted and loaded automatically (no Npcap/installer needed). dev may be:
 #     auto                      -> first IPv4 adapter with a default gateway
 #     <adapter substring>       -> e.g. "Wi-Fi", "Ethernet", "Realtek", "Intel"
 #     <local IPv4 address>      -> e.g. 192.168.1.50 (most deterministic)
