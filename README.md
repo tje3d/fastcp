@@ -39,18 +39,22 @@ It was written to remove the CPU and packet-rate bottlenecks of `udp2raw` while 
 
 | Path (same server link, TCP 8080) | Download | Upload |
 |---|---|---|
-| **fastcp**, 1200 B UDP payload | 148 Mbps @ 150 offered · **~155–159 Mbps ceiling** | 40 → 40, 60 → 60 · **~69 Mbps ceiling** |
-| **fastcp**, 1400 B UDP payload | 150 → 150, 200 → 181 Mbps · **~181–185 Mbps ceiling** | 60 → 60 · **~69 Mbps ceiling** |
+| **fastcp**, 1400 B UDP payload (8 s sustained) | ~150 Mbps for first 2 s, then **~110–113 Mbps sustained** | ~58–69 Mbps |
+| **fastcp**, 1400 B payload (short burst) | 150 → 150, 200 → 181 Mbps for ~2 s | 60 → 60 Mbps |
+| **fastcp**, 1424 B payload | **~60–63 Mbps** (outer 1500 B collapses on the 1492 B path MTU) | ~0–60 Mbps |
+| Hysteria2 over fastcp, 1400 B cap, PMTU enabled (`up: 50`, `down: 120–140`) | **~85–94 Mbps** | ~46–58 Mbps |
 | `udp2raw` raw, 1200 B payload | 143 Mbps | ~80 Mbps |
 | `udp2raw` raw, 1400 B payload | 83 Mbps | ~0 Mbps |
 | Snell (KCP) inside `udp2raw` | 58.9 / 53.5 Mbps | 51.7 / 37.9 Mbps |
 | Hysteria2 (QUIC) inside `udp2raw` | 53.5–56.8 Mbps | 53.3–71.6 Mbps |
 | Snell direct (real TCP, no tunnel) | 337–340 Mbps | 51–82 Mbps |
+| Hysteria2 direct (real UDP, no tunnel) | up to ~460 Mbps | line-limited |
 
-- **≈3× faster** than Hysteria2/Snell running inside `udp2raw` on the same link.
+- **≈2× faster sustained** than Hysteria2/Snell inside `udp2raw` on the same link (~110–113 vs ~55 Mbps), and ~3× on short bursts. Hysteria2 over fastcp improves from ~53–57 Mbps to **~85–94 Mbps**.
 - **Server RSS ≈ 2.2–2.5 MB**, macOS client RSS ≈ 1.0–1.8 MB.
 - **CPU:** at 150 Mbps download the server uses ≈0–4% of one core and the client ≈48–50%; at 60 Mbps upload the server uses 3–6% and the client 10–12%.
-- The remaining ~160–185 Mbps downlink ceiling is the path/fake-TCP limit of that test link, not CPU.
+- **Path shaping:** the tested ISP/path allows a short ~150–200 Mbps burst on a fake-TCP flow, then limits sustained throughput to ~110–113 Mbps at the 1400 B payload size (~10k packets/s class). A TLS-record-looking payload did **not** raise this cap (112 vs 110 Mbps), so payload obfuscation alone does not bypass it; real-TCP direct Snell (337–340 Mbps) and real-UDP direct Hysteria2 (~460 Mbps) are not subject to the same fake-TCP shaping.
+- **Packet-size cliff:** outer IPv4 packets of 1484 B (payload 1408) sustained ~113 Mbps, while 1492 B (payload 1416) and 1500 B (payload 1424) collapsed to ~62 Mbps. `fastcp` therefore caps UDP payloads at **1400 B** (outer 1476 B) for a safe margin under common PPPoE/1492 B path MTUs.
 
 > The 337–340 Mbps figure is Snell over a normal TCP connection **without** `udp2raw`; it is only a baseline showing the line capacity. `fastcp` runs inside the fake-TCP transport and is compared with the fake-TCP rows.
 
@@ -112,9 +116,9 @@ Multiple clients are supported simultaneously. The server identifies sessions by
 | TCP header | 32 B | Timestamps option (`NOP,NOP,TS`); **44 B** on SYN with MSS / SACK-permitted / window-scale options |
 | Counter | 8 B | big-endian per-direction packet counter |
 | Ciphertext + tag | N B + 16 B | AES-256-GCM ciphertext and authentication tag (AAD `fastcp-v1-data`), nonce = `0x00000000 || counter_be64` |
-| **Max UDP payload** | **1424 B** | total IPv4 packet = 20 + 32 + 8 + 1424 + 16 = 1500 B |
+| **Max UDP payload** | **1400 B** | total IPv4 packet = 20 + 32 + 8 + 1400 + 16 = 1476 B (safe under 1492 B path MTU) |
 
-Overhead is **76 bytes per packet** on the wire (IPv4 + TCP + counter + tag).
+Overhead is **76 bytes per packet** on the wire (IPv4 + TCP + counter + tag) for data packets up to 1400 B. Inner UDP datagrams larger than 1400 B are dropped (matching QUIC/Hysteria2 path-MTU discovery so the inner protocol converges to a safe packet size).
 
 ### Handshake
 
@@ -470,7 +474,9 @@ proxies:
     obfs-password: "YOUR_OBFS_PASSWORD"
 ```
 
-> **Bandwidth settings:** omit `up` / `down` so Hysteria2 uses its adaptive congestion control (BBR-like behaviour), or set conservative values (for example `up: 40`, `down: 100`). Do not configure aggressive Brutal bandwidths larger than the fastcp tunnel capacity (~50–180 Mbps depending on the path); doing so causes queue build-up and loss inside the tunnel.
+> **Bandwidth settings:** mihomo requires integer values, not strings (`"50 Mbps"` fails to dial). For the tested link use `up: 50`, `down: 120`–`140`; this gave **~85–94 Mbps** download and ~46–58 Mbps upload (line upload ceiling). Without `up`/`down` (BBR) it is a little slower (~51–85 Mbps and more variable). Do not set aggressive values far above the tunnel capacity (~110–113 Mbps sustained raw); that only adds loss.
+>
+> **MTU / packet size:** keep Hysteria2's QUIC path-MTU discovery enabled (default) and let fastcp's 1400 B cap steer QUIC packet sizes; this measured ~85–94 Mbps. Setting `quic.disablePathMTUDiscovery: true` on the Hysteria2 server also works stably (~80–85 Mbps) but uses smaller QUIC packets and is slightly slower here. Do **not** raise fastcp's payload limit to 1424 B / 1500 B outer on PPPoE/1492-MTU links: throughput collapses to ~60 Mbps.
 
 Other UDP VPNs work the same way: point their client-side server address at fastcp's `--local` UDP port and their server-side listen address at fastcp's `--target`.
 
@@ -481,32 +487,38 @@ Other UDP VPNs work the same way: point their client-side server address at fast
 ### Test setup
 
 - Server: Linux x86_64 VPS, 2 vCPU, connected over TCP 8080 (fake TCP).
-- Client: macOS arm64 over Wi-Fi.
+- Client: macOS arm64 over Wi-Fi; idle transport RTT measured **avg 53.8 ms** (min 52.5, max 60.5) at the UDP level.
 - Paced UDP benchmark; download and upload measured separately.
-- Server RSS measured after sessions; CPU sampled during transfer.
 
-| Metric | 1200 B payload | 1400 B payload |
-|---|---|---|
-| Download @ 100 Mbps offered | 100.0 Mbps (100%) | — |
-| Download @ 150 Mbps offered | 148.3 Mbps (99%) | 150.0 Mbps (100%) |
-| Download @ 200 Mbps offered | 154.2 Mbps (77%) | 181.1 Mbps (91%) |
-| Observed download ceiling | ~155–159 Mbps | ~181–185 Mbps |
-| Upload @ 40 / 60 Mbps offered | 40 / 60 Mbps | — |
-| Upload @ 80 Mbps offered | 69 Mbps | 69 Mbps |
-| Upload ceiling (line limit at test time) | ~69 Mbps | ~69 Mbps |
-| Server RSS | ~2.2–2.5 MB | ~2.2–2.5 MB |
-| Client RSS | ~1.0–1.8 MB | ~1.0–1.8 MB |
-| Server CPU (150 Mbps down / 60 Mbps up) | ~0–4% / 3–6% | — |
-| Client CPU (150 Mbps down / 60 Mbps up) | ~48–50% / 10–12% | — |
-| Binary size | Linux ~501 KB · macOS ~433 KB · Windows ~483 KB | — |
+### Current build (1400 B payload cap)
+
+| Metric | Result |
+|---|---|
+| Sustained download, 1400 B payload, 150 Mbps offered for 8 s | ~150 Mbps for first 2 s, then **~110–113 Mbps** (per-second: 150, 150, 129, 111, 111, 110, 112, 112) |
+| Sustained download, 1408 B payload (1484 B outer) | **~113–114 Mbps** |
+| Sustained download, 1416 B payload (1492 B outer) | **~62 Mbps** (MTU cliff) |
+| Sustained download, 1424 B payload (1500 B outer) | **~63 Mbps** |
+| Upload, 1200 B payload, 80 Mbps offered for 5 s | ~58 Mbps (~36.7 MB received; line upload ceiling 60–80 Mbps depending on time) |
+| **Hysteria2 over fastcp**, PMTU enabled, `up: 50`, `down: 120–140` | **~85–94 Mbps** down (50 MB: 4.27–4.73 s), ~46–58 Mbps up |
+| Hysteria2 over fastcp, PMTU disabled (`disablePathMTUDiscovery: true`) | ~79–85 Mbps down |
+| Hysteria2 over fastcp, old 1424 B cap + PMTU enabled | ~51–58 Mbps (outer 1493–1500 B packets hit the MTU cliff) |
+| Server RSS | ~2.2–2.5 MB (idle → active) |
+| Client RSS | ~1.0–1.8 MB |
+| Server CPU | ~0–4% at 110–150 Mbps down; 3–6% at 60 Mbps up |
+| Client CPU | ~48–50% at 150 Mbps down; 10–12% at 60 Mbps up |
+| Binary size | Linux ~501 KB (513 KB with current changes) · macOS ~433 KB · Windows ~483 KB |
+
+### Sustained path shaping (observed)
+
+The tested path gives a fake-TCP flow a short burst (~150–200 Mbps for ~2 s at 1400–1408 B payload), then settles to **~110–113 Mbps** sustained. Larger outer packets (≥1492 B) fall off a cliff (~62 Mbps). A lab experiment that replaced the download payload with TLS-application-data-style records (`17 03 03 ...`) produced the same sustained 112 Mbps, and a pattern payload produced 110 Mbps, so this shaping is not simple payload-signature filtering; obfuscating the payload alone does not remove it. Real TCP (Snell direct, 337–340 Mbps) and real UDP (Hysteria2 direct, up to ~460 Mbps) are not subject to this fake-TCP shaping.
 
 ### Why udp2raw was the bottleneck
 
 1. **Single-core CPU saturation** — on the same server, `udp2raw` consumed 99–110% of one core during raw downloads and the Mac client hit ~116% CPU during uploads: per-packet raw sockets, software AES-CBC + HMAC-SHA1, extra copies, and limited batching.
-2. **1400-byte payload cliff** — with 1400 B payloads the outer packet exceeds the safe size (~1375 B threshold / fragmentation on the tested path), collapsing raw `udp2raw` throughput from 143 Mbps to 83 Mbps down and to ~0 Mbps up.
-3. **Tunnel-in-tunnel overhead** — Snell/KCP and Hysteria2/QUIC add their own ACK, retransmit, and congestion-control reactions on top of fake-TCP drops, capping them around 55–60 Mbps.
+2. **Packet-size cliff** — raw `udp2raw` at 1400 B payload exceeded the safe size on the tested path and collapsed from 143 Mbps (1200 B) to 83 Mbps down and ~0 Mbps up. `fastcp` now caps UDP payloads at 1400 B (outer 1476 B), staying safely below the ~1484–1492 B cliff.
+3. **Tunnel-in-tunnel overhead** — Snell/KCP and Hysteria2/QUIC add their own ACK, retransmit, and congestion-control reactions on top of fake-TCP drops, capping them around 55–60 Mbps inside `udp2raw`; inside `fastcp` with the safe 1400 B cap, Hysteria2 reaches **~85–94 Mbps**.
 
-`fastcp` removes bottlenecks (1) and (2) with batched syscalls (`recvmmsg`/`sendmmsg`, BPF multi-record reads, pcap non-blocking reads), AES-256-GCM using hardware acceleration, keyed-BLAKE3 authentication without extra packets, and compact session state. The remaining ~160–185 Mbps ceiling is the path's fake-TCP limit on that link, not CPU.
+`fastcp` removes bottlenecks (1) and (2) with batched syscalls (`recvmmsg`/`sendmmsg`, BPF multi-record reads, pcap non-blocking reads), AES-256-GCM using hardware acceleration, keyed-BLAKE3 authentication without extra packets, compact session state, and MTU-safe packet sizing. The remaining ~110–113 Mbps sustained ceiling is the path's fake-TCP shaping on that link, not CPU or fastcp crypto.
 
 ---
 
@@ -554,13 +566,13 @@ Output: `target/x86_64-pc-windows-gnu/release/fastcp.exe`.
 
 ### Release artifacts
 
-Version `v0.1.0` artifacts attached to the GitHub Release:
+Version `v0.1.1` artifacts attached to the GitHub Release:
 
 | Asset | Contents |
 |---|---|
-| `fastcp-v0.1.0-linux-x86_64` / `.tar.gz` | Linux binary (+ `fastcp.conf.example`, docs) |
-| `fastcp-v0.1.0-macos-arm64` / `.tar.gz` | macOS arm64 binary (+ docs) |
-| `fastcp-v0.1.0-windows-x86_64.exe` / `.zip` | Windows binary (`fastcp.exe` + `fastcp.conf.example`) |
+| `fastcp-v0.1.1-linux-x86_64` / `.tar.gz` | Linux binary (+ `fastcp.conf.example`, docs) |
+| `fastcp-v0.1.1-macos-arm64` / `.tar.gz` | macOS arm64 binary (+ docs) |
+| `fastcp-v0.1.1-windows-x86_64.exe` / `.zip` | Windows binary (`fastcp.exe` + `fastcp.conf.example`) |
 | `SHA256SUMS` | SHA-256 checksums for all assets |
 
 ---
@@ -573,7 +585,9 @@ Version `v0.1.0` artifacts attached to the GitHub Release:
 | Nothing works, no handshake | Server firewall/security group must allow **TCP `<port>`** (e.g. 8080). Check `iptables -I INPUT -p tcp --dport 8080 -j DROP` (or equivalent nftables rule) exists on the server; without it the kernel sends RSTs. |
 | Handshake works then stalls after ~128 KiB | Make sure you are running a current build (data packets ACK-only, window 64240, cumulative ACKs). The old PSH + small-window framing triggers a middlebox stall on some paths. |
 | Server doesn't see any packets | Wrong interface, raw capture permission (`sudo`/Administrator), or missing Npcap on Windows (`wpcap.dll not found`). Check `FASTCP_DEBUG=1` on the client and `journalctl -u fastcp -f` on the server. |
-| Low throughput inside Hysteria2 | Remove Hysteria2 `up`/`down` (Brutal) settings or set them below the tunnel capacity; use BBR/adaptive mode. Also try `--sport` fixed to keep the same NAT mapping. |
+| Low throughput inside Hysteria2 | Keep inner UDP packets ≤ 1400 B (QUIC/Hysteria2 PMTU enabled handles this when fastcp's cap is 1400 B). In mihomo use integer `up: 50`, `down: 120`–`140` (not `"50 Mbps"` strings and not hundreds of Mbps); do not disable PMTU unless needed. |
+| Throughput collapses to ~60 Mbps with large packets | Outer IPv4 packets near 1500 B exceed a 1492 B path MTU. Use the current build (1400 B payload cap → 1476 B outer); do not raise the payload cap to 1424 B. |
+| Hysteria2 dials time out with `up`/`down` set | mihomo expects integer Mbps values (`up: 50`, `down: 120`), not strings such as `"50 Mbps"`. |
 | Two clients behind the same NAT confuse sessions | Give each client a different `--sport` (or fixed `sport` in `fastcp.conf`). |
 | Windows: `wpcap.dll not found` | Install Npcap from <https://npcap.com> and run as Administrator. |
 | Windows: `device ... is ambiguous` | Use the full Npcap device name from the printed list as `dev`. |
@@ -596,8 +610,10 @@ Version `v0.1.0` artifacts attached to the GitHub Release:
 ## Limitations
 
 - IPv4 only; no IPv6 transport or inner-payload parsing (inner UDP payloads are treated as opaque bytes).
+- Inner UDP datagrams larger than **1400 B** are dropped on purpose to keep outer IPv4 packets ≤ 1476 B; configure inner protocols (e.g. Hysteria2 QUIC) to stay within that size.
 - One UDP target per server instance (`--target`), one fake-TCP port per server process.
 - Linux server requires iptables/nftables rule to suppress kernel RSTs; Windows requires Npcap and Administrator; macOS client requires root (`/dev/bpf*`).
+- Payload obfuscation is not implemented: experiments showed TLS-record-looking payloads did not change the path's sustained fake-TCP shaping (~110–113 Mbps). Hysteria2's Salamander obfuscation inside the tunnel is unaffected by this limit.
 - Windows backend is cross-compiled and not yet runtime-tested on a Windows host in the development environment.
 - No forward secrecy, per-client keys, or traffic shaping/QoS.
 - `fastcp` is a transport tunnel, not a full VPN; pair it with Hysteria2/WireGuard/etc. for encryption, authentication, and routing policy.

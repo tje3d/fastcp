@@ -11,7 +11,11 @@ pub const FLAG_RST: u8 = 0x04;
 pub const FLAG_PSH: u8 = 0x08;
 pub const FLAG_ACK: u8 = 0x10;
 
-pub const MAX_UDP_PAYLOAD: usize = 1424; // 1500 - ip20 - tcp32 - ctr8 - tag16
+// Keep the outer IPv4 packet <= 1476 B (20 IP + 32 TCP + 8 ctr + 1400 payload + 16 tag).
+// Many paths (PPPoE, tunnels) have an effective MTU below 1500; lab measurements on the
+// target path collapsed from ~113 Mbps at 1408 B payload (1484 B outer) to ~62 Mbps at
+// 1416 B (1492 B outer), so 1400 B leaves a safe margin while retaining ~99% efficiency.
+pub const MAX_UDP_PAYLOAD: usize = 1400;
 pub const DATA_OVERHEAD: usize = 24; // ctr(8) + tag(16)
 pub const MAX_PACKET: usize = 1500;
 
