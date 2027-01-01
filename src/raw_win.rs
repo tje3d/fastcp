@@ -298,10 +298,12 @@ fn open_handle(api: &WdApi, filter: &str, flags: u64) -> io::Result<Handle> {
 
 fn tune_handle(api: &WdApi, h: Handle) {
     unsafe {
-        // Larger queues smooth scheduling spikes; failures here are harmless.
-        (api.set_param)(h, WD_PARAM_QUEUE_LENGTH, 8192);
-        (api.set_param)(h, WD_PARAM_QUEUE_SIZE, 8 * 1024 * 1024);
-        (api.set_param)(h, WD_PARAM_QUEUE_TIME, 1000);
+        // Keep queues large enough to absorb bursts but bounded so a slow
+        // reader cannot build hundreds of milliseconds of latency (1 MiB is
+        // ~70 ms at 110 Mbps). Failures here are harmless.
+        (api.set_param)(h, WD_PARAM_QUEUE_LENGTH, 1024);
+        (api.set_param)(h, WD_PARAM_QUEUE_SIZE, SOCKET_BUFFER_BYTES as u64);
+        (api.set_param)(h, WD_PARAM_QUEUE_TIME, 500);
     }
 }
 
@@ -493,16 +495,50 @@ pub fn local_ipv4(iface: &str) -> io::Result<Ipv4Addr> {
 
 const RX_BATCH: usize = 64;
 const RX_SLOT: usize = 2048;
-const RX_QUEUE_MAX: usize = 8192;
+const RX_QUEUE_MAX: usize = 1024;
 const RX_DRAIN_MAX: usize = 512;
+const RX_FREE_MAX: usize = 1024;
 // WaitForMultipleObjects accepts at most 64 handles; one is the WinDivert RX event.
 const MAX_UDP_WAIT: usize = 63;
+
+/// Incoming packet queue plus a pool of reusable packet buffers.
+/// The RX thread copies into pooled `Vec`s (no heap allocation per packet after
+/// warm-up) and `recv_packets` returns the buffers to the free list after use.
+struct RxState {
+    ready: VecDeque<Vec<u8>>,
+    free: Vec<Vec<u8>>,
+}
+
+impl RxState {
+    fn take_buf(&mut self) -> Vec<u8> {
+        self.free.pop().unwrap_or_default()
+    }
+
+    fn recycle(&mut self, mut buf: Vec<u8>) {
+        if self.free.len() < RX_FREE_MAX {
+            buf.clear();
+            self.free.push(buf);
+        }
+    }
+
+    fn push_slice(&mut self, data: &[u8]) {
+        if self.ready.len() >= RX_QUEUE_MAX {
+            if let Some(old) = self.ready.pop_front() {
+                self.recycle(old);
+            }
+        }
+        let mut buf = self.take_buf();
+        buf.extend_from_slice(data);
+        self.ready.push_back(buf);
+    }
+}
 
 pub struct RawSocket {
     api: Arc<WdApi>,
     rx: usize,
     tx: usize,
-    queue: Arc<Mutex<VecDeque<Vec<u8>>>>,
+    queue: Arc<Mutex<RxState>>,
+    rx_scratch: Vec<Vec<u8>>,
     event: usize,
     udp_events: HashMap<usize, Handle>,
     rx_thread: Option<JoinHandle<()>>,
@@ -549,29 +585,18 @@ fn filters_for(filter: RxFilter) -> (String, String) {
     }
 }
 
-fn push_packet(queue: &Arc<Mutex<VecDeque<Vec<u8>>>>, event: Handle, pkt: Vec<u8>) {
-    {
-        let mut q = queue.lock().unwrap();
-        if q.len() >= RX_QUEUE_MAX {
-            q.pop_front();
-        }
-        q.push_back(pkt);
-    }
-    unsafe {
-        SetEvent(event);
-    }
-}
-
 fn rx_loop(
     rx: Handle,
     event: Handle,
     recv_ex: WdRecvExFn,
     recv: WdRecvFn,
-    queue: Arc<Mutex<VecDeque<Vec<u8>>>>,
+    queue: Arc<Mutex<RxState>>,
 ) {
-    let debug = std::env::var_os("FASTCP_DEBUG").is_some();
+    let debug = debug_enabled();
     let mut buf = vec![0u8; RX_BATCH * RX_SLOT];
     let mut addrs = [WdAddress::default(); RX_BATCH];
+    let mut big = vec![0u8; 65535];
+    let mut ranges = [(0usize, 0usize); RX_BATCH];
     loop {
         let mut addr_len: Uint = (RX_BATCH * WD_ADDR_SIZE) as Uint;
         let mut recv_len: Uint = 0;
@@ -595,14 +620,14 @@ fn rx_loop(
             }
             if code == 122 {
                 // ERROR_INSUFFICIENT_BUFFER: rare oversized packet; read one packet with a 64 KiB buffer.
-                let mut big = vec![0u8; 65535];
                 let mut n: Uint = 0;
                 let mut a = WdAddress::default();
                 let r = unsafe { recv(rx, big.as_mut_ptr() as *mut c_void, big.len() as Uint, &mut n, &mut a) };
                 if r != 0 {
                     if n as usize >= 20 {
-                        big.truncate(n as usize);
-                        push_packet(&queue, event, big);
+                        let n = n as usize;
+                        queue.lock().unwrap().push_slice(&big[..n]);
+                        unsafe { SetEvent(event) };
                     }
                 } else {
                     let c2 = unsafe { GetLastError() };
@@ -622,7 +647,7 @@ fn rx_loop(
         let total = (recv_len as usize).min(buf.len());
         let npkts = (addr_len as usize) / WD_ADDR_SIZE;
         let mut off = 0usize;
-        let mut pushed = false;
+        let mut nr = 0usize;
         for _ in 0..npkts {
             if off + 20 > total {
                 break;
@@ -635,12 +660,22 @@ fn rx_loop(
                 }
                 break;
             }
-            let pkt = buf[off..off + tot].to_vec();
+            ranges[nr] = (off, tot);
+            nr += 1;
             off += tot;
-            push_packet(&queue, event, pkt);
-            pushed = true;
         }
-        if !pushed && debug {
+        if nr > 0 {
+            // One mutex acquisition per WinDivert batch instead of per packet.
+            {
+                let mut q = queue.lock().unwrap();
+                for &(off, tot) in &ranges[..nr] {
+                    q.push_slice(&buf[off..off + tot]);
+                }
+            }
+            unsafe {
+                SetEvent(event);
+            }
+        } else if debug {
             eprintln!("[raw win] WinDivertRecvEx: {} bytes, {} addrs, no parsable IPv4 packet", total, npkts);
         }
     }
@@ -650,7 +685,7 @@ impl RawSocket {
     pub fn open(_iface: &str, filter: RxFilter) -> io::Result<Self> {
         let (api, dir) = load_windivert()?;
         let api = Arc::new(api);
-        let debug = std::env::var_os("FASTCP_DEBUG").is_some();
+        let debug = debug_enabled();
         let (rx_filter, tx_filter) = filters_for(filter);
         if debug {
             eprintln!("[raw win] WinDivert 2.2.2 files: {}", dir.display());
@@ -678,7 +713,10 @@ impl RawSocket {
             }
             return Err(e);
         }
-        let queue: Arc<Mutex<VecDeque<Vec<u8>>>> = Arc::new(Mutex::new(VecDeque::with_capacity(1024)));
+        let queue: Arc<Mutex<RxState>> = Arc::new(Mutex::new(RxState {
+            ready: VecDeque::with_capacity(64),
+            free: Vec::with_capacity(64),
+        }));
         let q2 = Arc::clone(&queue);
         let recv_ex = api.recv_ex;
         let recv = api.recv;
@@ -703,6 +741,7 @@ impl RawSocket {
             rx: rx as usize,
             tx: tx as usize,
             queue,
+            rx_scratch: Vec::with_capacity(64),
             event: event as usize,
             udp_events: HashMap::new(),
             rx_thread: Some(rx_thread),
@@ -711,7 +750,7 @@ impl RawSocket {
 
     #[inline]
     fn queue_nonempty(&self) -> bool {
-        !self.queue.lock().unwrap().is_empty()
+        !self.queue.lock().unwrap().ready.is_empty()
     }
 
     /// Keep a WSA event (FD_READ | FD_CLOSE) associated with each currently polled UDP
@@ -754,21 +793,29 @@ impl RawSocket {
         Ok(())
     }
 
-    pub fn recv_packets<F: FnMut(&[u8])>(&mut self, mut f: F) -> io::Result<usize> {
-        let mut items: Vec<Vec<u8>> = Vec::new();
+    pub fn recv_packets<F: FnMut(&mut [u8])>(&mut self, mut f: F) -> io::Result<usize> {
+        let mut items = std::mem::take(&mut self.rx_scratch);
+        items.clear();
         {
             let mut q = self.queue.lock().unwrap();
-            let n = q.len().min(RX_DRAIN_MAX);
+            let n = q.ready.len().min(RX_DRAIN_MAX);
             for _ in 0..n {
-                if let Some(p) = q.pop_front() {
+                if let Some(p) = q.ready.pop_front() {
                     items.push(p);
                 }
             }
         }
         let count = items.len();
-        for p in &items {
-            f(p);
+        for p in &mut items {
+            f(p.as_mut_slice());
         }
+        {
+            let mut q = self.queue.lock().unwrap();
+            for p in items.drain(..) {
+                q.recycle(p);
+            }
+        }
+        self.rx_scratch = items;
         Ok(count)
     }
 

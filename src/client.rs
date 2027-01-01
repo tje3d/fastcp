@@ -7,6 +7,76 @@ use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, UdpSocket};
 use std::os::fd::AsRawFd;
 use std::time::{Duration, Instant};
 
+/// Local UDP socket towards the tunnelled application.
+///
+/// Once the peer is known, the socket is `connect()`ed so reply datagrams use
+/// `send` (no per-packet destination lookup) and receive filtering is cheaper.
+/// To preserve the old behaviour where a restarted local application comes from
+/// a new ephemeral port, a connected socket is rebound after 2 s without local
+/// receive traffic; the next packet then discovers the new peer again.
+struct LocalUdp {
+    sock: UdpSocket,
+    local: SocketAddrV4,
+    peer: Option<SocketAddrV4>,
+    connected: bool,
+    last_rx: Instant,
+}
+
+impl LocalUdp {
+    fn bind(local: SocketAddrV4) -> io::Result<Self> {
+        let sock = UdpSocket::bind(local)?;
+        sock.set_nonblocking(true)?;
+        crate::raw::tune_udp(&sock, crate::raw::SOCKET_BUFFER_BYTES);
+        Ok(LocalUdp { sock, local, peer: None, connected: false, last_rx: Instant::now() })
+    }
+
+    fn note_peer(&mut self, peer: SocketAddrV4, now: Instant) {
+        self.last_rx = now;
+        if !self.connected || self.peer != Some(peer) {
+            self.peer = Some(peer);
+            self.connected = self.sock.connect(peer).is_ok();
+        }
+    }
+
+    fn maybe_reset_idle(&mut self, now: Instant) {
+        if self.connected && now.duration_since(self.last_rx) >= Duration::from_secs(2) {
+            // Rebind unconnected so a local app restart with a new source port is
+            // accepted again (AF_UNSPEC disconnect is not portable, e.g. macOS).
+            // Keep the last peer so downstream-only traffic can still be delivered
+            // via send_to until the local app sends a packet and is re-connected.
+            if let Ok(mut s) = Self::bind(self.local) {
+                s.peer = self.peer;
+                s.last_rx = now;
+                *self = s;
+            }
+        }
+    }
+
+    fn send(&self, data: &[u8]) -> io::Result<usize> {
+        if self.connected {
+            self.sock.send(data)
+        } else if let Some(p) = self.peer {
+            self.sock.send_to(data, p)
+        } else {
+            Ok(0)
+        }
+    }
+
+    /// Returns (bytes, peer). For a connected socket the kernel already filters
+    /// to the peer, so `recv` is used and the stored peer is returned.
+    fn recv(&self, buf: &mut [u8]) -> io::Result<(usize, Option<SocketAddrV4>)> {
+        if self.connected {
+            self.sock.recv(buf).map(|n| (n, self.peer))
+        } else {
+            match self.sock.recv_from(buf) {
+                Ok((n, SocketAddr::V4(a))) => Ok((n, Some(a))),
+                Ok((n, _)) => Ok((n, None)),
+                Err(e) => Err(e),
+            }
+        }
+    }
+}
+
 pub struct ClientCfg {
     pub remote: SocketAddrV4,
     pub local: SocketAddrV4,
@@ -36,7 +106,7 @@ struct Conn {
 }
 
 impl Conn {
-    fn new(sport: u16, psk: &[u8; 32], _local_ip: Ipv4Addr, remote: SocketAddrV4, now: Instant) -> Self {
+    fn new(sport: u16, psk: &[u8; 32], _local_ip: Ipv4Addr, _remote: SocketAddrV4, now: Instant) -> Self {
         let tsval_base = random_u32();
         let isn_c = client_isn_v2(psk, tsval_base);
         Conn {
@@ -113,11 +183,7 @@ fn queue_data(
         return false;
     }
     let ctr = c.tx_ctr;
-    let mut wire = [0u8; MAX_UDP_PAYLOAD + DATA_OVERHEAD];
-    wire[..8].copy_from_slice(&ctr.to_be_bytes());
-    wire[8..8 + payload.len()].copy_from_slice(payload);
-    let sealed = seal_in_place(cipher, ctr, &mut wire[8..], payload.len());
-    let wire_total = 8 + sealed;
+    let wire_total = 8 + payload.len() + 16;
     let spec = PacketSpec {
         src: local_ip,
         dst: *remote.ip(),
@@ -130,7 +196,9 @@ fn queue_data(
         tsecr: c.peer_tsval,
     };
     let total = 20 + 32 + wire_total;
-    batch.push(*remote.ip(), total, |buf| build_packet(buf, &spec, &wire[..wire_total]));
+    batch.push(*remote.ip(), total, |buf| {
+        build_data_packet(buf, &spec, cipher, ctr, payload)
+    });
     c.tx_seq = c.tx_seq.wrapping_add(wire_total as u32);
     c.tx_ctr = c.tx_ctr.wrapping_add(1);
     c.last_tx = now;
@@ -146,9 +214,8 @@ pub fn run(cfg: ClientCfg) -> io::Result<()> {
         .sport
         .unwrap_or_else(|| 20000 + (random_u32() % 40000) as u16);
     let mut raw = RawSocket::open(&cfg.dev, RxFilter::Client { sport: remote.port(), dport: sport })?;
-    let udp = UdpSocket::bind(cfg.local)?;
-    udp.set_nonblocking(true)?;
-    crate::raw::tune_udp(&udp, 8 * 1024 * 1024);
+    let mut udp = LocalUdp::bind(cfg.local)?;
+    let dbg = crate::raw::debug_enabled();
     println!(
         "[fastcp client] local ip {} dev {} fake-tcp sport {} -> {} ; local udp {}",
         local_ip, cfg.dev, sport, remote, cfg.local
@@ -161,7 +228,6 @@ pub fn run(cfg: ClientCfg) -> io::Result<()> {
     raw.send_packets(&batch)?;
     batch.clear();
 
-    let mut last_peer: Option<SocketAddrV4> = None;
     let mut tx_bytes = 0u64;
     let mut tx_pkts = 0u64;
     let mut rx_bytes = 0u64;
@@ -175,6 +241,7 @@ pub fn run(cfg: ClientCfg) -> io::Result<()> {
 
     loop {
         let now = Instant::now();
+        udp.maybe_reset_idle(now);
         // Handshake retransmit / keepalive / dead-link detection.
         if !conn.established {
             if now.duration_since(conn.last_syn) >= Duration::from_millis(300) {
@@ -214,7 +281,7 @@ pub fn run(cfg: ClientCfg) -> io::Result<()> {
         let (raw_ready, udp_ready) = {
             let mut fds = [
                 libc::pollfd { fd: raw.rx_fd(), events: libc::POLLIN, revents: 0 },
-                libc::pollfd { fd: udp.as_raw_fd(), events: libc::POLLIN, revents: 0 },
+                libc::pollfd { fd: udp.sock.as_raw_fd(), events: libc::POLLIN, revents: 0 },
             ];
             let pr = unsafe { libc::poll(fds.as_mut_ptr(), 2, 50) };
             if pr < 0 {
@@ -224,61 +291,63 @@ pub fn run(cfg: ClientCfg) -> io::Result<()> {
                 }
                 return Err(e);
             }
-            if std::env::var_os("FASTCP_DEBUG").is_some() && (fds[0].revents != 0 || fds[1].revents != 0) {
+            if dbg && (fds[0].revents != 0 || fds[1].revents != 0) {
                 eprintln!("[debug] poll revents raw={:#x} udp={:#x}", fds[0].revents, fds[1].revents);
             }
             (fds[0].revents & libc::POLLIN != 0, fds[1].revents & libc::POLLIN != 0)
         };
         #[cfg(windows)]
         let (raw_ready, udp_ready) = {
-            let (r, u) = raw.wait_io(&[&udp], 50)?;
+            let (r, u) = raw.wait_io(&[&udp.sock], 50)?;
             (r, u.first().copied().unwrap_or(false))
         };
         let now = Instant::now();
 
         if raw_ready {
-            let dbg = std::env::var_os("FASTCP_DEBUG").is_some();
             let mut got_data = false;
             let got = raw.recv_packets(|pkt| {
-                let p = match parse_packet(pkt) {
-                    Some(p) => p,
-                    None => {
-                        if dbg { eprintln!("[debug] raw packet parse failed len={}", pkt.len()); }
-                        return;
-                    }
+                let (src, dst, sport, dport, seq, ack, flags, tsval, tsecr, payload_off, payload_len) = {
+                    let p = match parse_packet(pkt) {
+                        Some(p) => p,
+                        None => {
+                            if dbg { eprintln!("[debug] raw packet parse failed len={}", pkt.len()); }
+                            return;
+                        }
+                    };
+                    (p.src, p.dst, p.sport, p.dport, p.seq, p.ack, p.flags, p.tsval, p.tsecr, p.payload_off, p.payload.len())
                 };
-                if p.src != remote_ip || p.dst != local_ip || p.sport != remote.port() || p.dport != conn.sport {
-                    if dbg { eprintln!("[debug] tuple mismatch {}:{} -> {}:{}", p.src, p.sport, p.dst, p.dport); }
+                if src != remote_ip || dst != local_ip || sport != remote.port() || dport != conn.sport {
+                    if dbg { eprintln!("[debug] tuple mismatch {}:{} -> {}:{}", src, sport, dst, dport); }
                     return;
                 }
-                if p.flags & (FLAG_RST | FLAG_FIN) != 0 {
+                if flags & (FLAG_RST | FLAG_FIN) != 0 {
                     return;
                 }
                 if !conn.established {
-                    if dbg { eprintln!("[debug] pre-est flags={:#x} seq={} ack={} tsval={:?} tsecr={:?}", p.flags, p.seq, p.ack, p.tsval, p.tsecr); }
-                    if p.flags & FLAG_SYN != 0 && p.flags & FLAG_ACK != 0 {
-                        if p.ack != conn.isn_c.wrapping_add(1) {
-                            if dbg { eprintln!("[debug] ack mismatch got {} want {}", p.ack, conn.isn_c.wrapping_add(1)); }
+                    if dbg { eprintln!("[debug] pre-est flags={:#x} seq={} ack={} tsval={:?} tsecr={:?}", flags, seq, ack, tsval, tsecr); }
+                    if flags & FLAG_SYN != 0 && flags & FLAG_ACK != 0 {
+                        if ack != conn.isn_c.wrapping_add(1) {
+                            if dbg { eprintln!("[debug] ack mismatch got {} want {}", ack, conn.isn_c.wrapping_add(1)); }
                             return;
                         }
-                        let tsval_s = match p.tsval {
+                        let tsval_s = match tsval {
                             Some(v) => v,
                             None => return,
                         };
-                        if p.tsecr != Some(conn.tsval_base) {
-                            if dbg { eprintln!("[debug] tsecr mismatch got {:?} want {:?}", p.tsecr, Some(conn.tsval_base)); }
+                        if tsecr != Some(conn.tsval_base) {
+                            if dbg { eprintln!("[debug] tsecr mismatch got {:?} want {:?}", tsecr, Some(conn.tsval_base)); }
                             return;
                         }
                         let expect = server_isn_v2(&psk, conn.tsval_base, tsval_s);
-                        if p.seq != expect {
-                            if dbg { eprintln!("[debug] server_isn mismatch got {} want {}", p.seq, expect); }
+                        if seq != expect {
+                            if dbg { eprintln!("[debug] server_isn mismatch got {} want {}", seq, expect); }
                             return;
                         }
                         let km = derive_key_material_v2(&psk, conn.tsval_base, tsval_s);
                         conn.c2s = Some(make_cipher(&km.c2s));
                         conn.s2c = Some(make_cipher(&km.s2c));
                         conn.tx_seq = conn.isn_c.wrapping_add(1);
-                        conn.rx_seq = p.seq.wrapping_add(1);
+                        conn.rx_seq = seq.wrapping_add(1);
                         conn.tx_ctr = 0;
                         conn.replay = ReplayWindow::new();
                         conn.peer_tsval = tsval_s;
@@ -292,36 +361,36 @@ pub fn run(cfg: ClientCfg) -> io::Result<()> {
                     }
                     return;
                 }
-                if p.flags & FLAG_SYN != 0 {
+                if flags & FLAG_SYN != 0 {
                     return;
                 }
-                if let Some(t) = p.tsval {
+                if let Some(t) = tsval {
                     conn.peer_tsval = t;
                 }
-                if p.payload.is_empty() {
+                if payload_len == 0 {
                     conn.last_rx = now;
                     return;
                 }
-                if p.payload.len() < DATA_OVERHEAD {
+                if payload_len < DATA_OVERHEAD {
                     return;
                 }
                 let ctr = u64::from_be_bytes([
-                    p.payload[0], p.payload[1], p.payload[2], p.payload[3],
-                    p.payload[4], p.payload[5], p.payload[6], p.payload[7],
+                    pkt[payload_off], pkt[payload_off + 1], pkt[payload_off + 2], pkt[payload_off + 3],
+                    pkt[payload_off + 4], pkt[payload_off + 5], pkt[payload_off + 6], pkt[payload_off + 7],
                 ]);
-                let ct_len = p.payload.len() - 8;
+                let ct_off = payload_off + 8;
+                let ct_len = payload_len - 8;
                 if ct_len > MAX_UDP_PAYLOAD + 16 {
                     return;
                 }
-                let mut tmp = [0u8; MAX_UDP_PAYLOAD + 16];
-                tmp[..ct_len].copy_from_slice(&p.payload[8..]);
                 let cipher = match conn.s2c.as_ref() {
                     Some(c) => c,
                     None => return,
                 };
-                if let Some(plain_len) = open_in_place(cipher, ctr, &mut tmp[..ct_len]) {
+                // Decrypt in place inside the receive buffer (no temporary copy).
+                if let Some(plain_len) = open_in_place(cipher, ctr, &mut pkt[ct_off..ct_off + ct_len]) {
                     if conn.replay.accept(ctr) {
-                        conn.rx_seq = p.seq.wrapping_add(p.payload.len() as u32);
+                        conn.rx_seq = seq.wrapping_add(payload_len as u32);
                         conn.last_rx = now;
                         if plain_len == 0 {
                             // Encrypted keepalive from the server: refresh last_rx only.
@@ -332,9 +401,7 @@ pub fn run(cfg: ClientCfg) -> io::Result<()> {
                         rx_bytes += plain_len as u64;
                         stat_rx_p += 1;
                         stat_rx_b += plain_len as u64;
-                        if let Some(peer) = last_peer {
-                            let _ = udp.send_to(&tmp[..plain_len], peer);
-                        }
+                        let _ = udp.send(&pkt[ct_off..ct_off + plain_len]);
                     }
                 }
             })?;
@@ -349,9 +416,9 @@ pub fn run(cfg: ClientCfg) -> io::Result<()> {
         if udp_ready {
             for _ in 0..256 {
                 let mut buf = [0u8; MAX_UDP_PAYLOAD + 1];
-                match udp.recv_from(&mut buf) {
-                    Ok((n, SocketAddr::V4(src))) => {
-                        last_peer = Some(src);
+                match udp.recv(&mut buf) {
+                    Ok((n, Some(src))) => {
+                        udp.note_peer(src, now);
                         if n <= MAX_UDP_PAYLOAD {
                             if queue_data(&mut conn, &buf[..n], local_ip, remote, now, &mut batch) {
                                 tx_pkts += 1;
@@ -361,7 +428,7 @@ pub fn run(cfg: ClientCfg) -> io::Result<()> {
                             }
                         }
                     }
-                    Ok((_, SocketAddr::V6(_))) => {}
+                    Ok((_, None)) => {}
                     Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
                     Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
                     Err(_) => break,

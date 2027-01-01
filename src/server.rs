@@ -47,8 +47,12 @@ fn session_key(ip: Ipv4Addr, port: u16) -> u64 {
     ((u32::from(ip) as u64) << 16) | port as u64
 }
 
+#[allow(clippy::too_many_arguments)]
 fn queue_synack(
-    p: &ParsedTcp<'_>,
+    client_ip: Ipv4Addr,
+    client_port: u16,
+    client_seq: u32,
+    client_tsval: Option<u32>,
     isn_s: u32,
     tsval_s: u32,
     local_ip: Ipv4Addr,
@@ -57,16 +61,16 @@ fn queue_synack(
 ) {
     let spec = PacketSpec {
         src: local_ip,
-        dst: p.src,
+        dst: client_ip,
         sport: port,
-        dport: p.sport,
+        dport: client_port,
         seq: isn_s,
-        ack: p.seq.wrapping_add(1),
+        ack: client_seq.wrapping_add(1),
         flags: FLAG_SYN | FLAG_ACK,
         tsval: tsval_s,
-        tsecr: p.tsval.unwrap_or(0),
+        tsecr: client_tsval.unwrap_or(0),
     };
-    batch.push(p.src, 64, |buf| build_packet(buf, &spec, &[]));
+    batch.push(client_ip, 64, |buf| build_packet(buf, &spec, &[]));
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -84,11 +88,7 @@ fn queue_data(
         return false;
     }
     let ctr = s.tx_ctr;
-    let mut wire = [0u8; MAX_UDP_PAYLOAD + DATA_OVERHEAD];
-    wire[..8].copy_from_slice(&ctr.to_be_bytes());
-    wire[8..8 + payload.len()].copy_from_slice(payload);
-    let sealed = seal_in_place(&s.s2c, ctr, &mut wire[8..], payload.len());
-    let wire_total = 8 + sealed;
+    let wire_total = 8 + payload.len() + 16;
     let spec = PacketSpec {
         src: local_ip,
         dst: client_ip,
@@ -101,7 +101,9 @@ fn queue_data(
         tsecr: s.peer_tsval,
     };
     let total = 20 + 32 + wire_total;
-    batch.push(client_ip, total, |buf| build_packet(buf, &spec, &wire[..wire_total]));
+    batch.push(client_ip, total, |buf| {
+        build_data_packet(buf, &spec, &s.s2c, ctr, payload)
+    });
     s.tx_seq = s.tx_seq.wrapping_add(wire_total as u32);
     s.tx_ctr = s.tx_ctr.wrapping_add(1);
     s.last_tx = now;
@@ -186,25 +188,28 @@ pub fn run(cfg: ServerCfg) -> io::Result<()> {
             let target = cfg.target;
             let port = cfg.port;
             raw.recv_packets(|pkt| {
-                let p = match parse_packet(pkt) {
-                    Some(p) => p,
-                    None => return,
+                let (src, dst, sport, dport, seq, flags, tsval, payload_off, payload_len) = {
+                    let p = match parse_packet(pkt) {
+                        Some(p) => p,
+                        None => return,
+                    };
+                    (p.src, p.dst, p.sport, p.dport, p.seq, p.flags, p.tsval, p.payload_off, p.payload.len())
                 };
-                if p.dst != local_ip || p.dport != port {
+                if dst != local_ip || dport != port {
                     return;
                 }
-                if p.flags & (FLAG_RST | FLAG_FIN) != 0 {
+                if flags & (FLAG_RST | FLAG_FIN) != 0 {
                     return;
                 }
-                if p.flags & FLAG_SYN != 0 && p.flags & FLAG_ACK == 0 {
+                if flags & FLAG_SYN != 0 && flags & FLAG_ACK == 0 {
                     // New tunnel handshake.
-                    let tsval_c = match p.tsval {
+                    let tsval_c = match tsval {
                         Some(v) => v,
                         None => return,
                     };
-                    let legacy = if p.seq == client_isn_v2(psk_ref, tsval_c) {
+                    let legacy = if seq == client_isn_v2(psk_ref, tsval_c) {
                         false
-                    } else if p.seq == client_isn(psk_ref, tsval_c, p.sport, port) {
+                    } else if seq == client_isn(psk_ref, tsval_c, sport, port) {
                         true
                     } else {
                         return;
@@ -212,8 +217,8 @@ pub fn run(cfg: ServerCfg) -> io::Result<()> {
                     let tsval_s = random_u32();
                     let (isn_s, km) = if legacy {
                         (
-                            server_isn(psk_ref, tsval_c, tsval_s, p.sport, port),
-                            derive_key_material(psk_ref, tsval_c, tsval_s, p.sport, port),
+                            server_isn(psk_ref, tsval_c, tsval_s, sport, port),
+                            derive_key_material(psk_ref, tsval_c, tsval_s, sport, port),
                         )
                     } else {
                         (
@@ -228,14 +233,14 @@ pub fn run(cfg: ServerCfg) -> io::Result<()> {
                     if udp.connect(target).is_err() || udp.set_nonblocking(true).is_err() {
                         return;
                     }
-                    crate::raw::tune_udp(&udp, 4 * 1024 * 1024);
-                    queue_synack(&p, isn_s, tsval_s, local_ip, port, &mut batch);
-                    let key = session_key(p.src, p.sport);
+                    crate::raw::tune_udp(&udp, crate::raw::SOCKET_BUFFER_BYTES);
+                    queue_synack(src, sport, seq, tsval, isn_s, tsval_s, local_ip, port, &mut batch);
+                    let key = session_key(src, sport);
                     let sess = Session {
                         c2s: make_cipher(&km.c2s),
                         s2c: make_cipher(&km.s2c),
                         tx_seq: isn_s.wrapping_add(1),
-                        rx_seq: p.seq.wrapping_add(1),
+                        rx_seq: seq.wrapping_add(1),
                         tx_ctr: 0,
                         replay: ReplayWindow::new(),
                         tsval_base: tsval_s,
@@ -246,42 +251,42 @@ pub fn run(cfg: ServerCfg) -> io::Result<()> {
                         udp,
                     };
                     if sessions.insert(key, sess).is_some() {
-                        println!("[fastcp server] session {}:{} replaced by new handshake", p.src, p.sport);
+                        println!("[fastcp server] session {}:{} replaced by new handshake", src, sport);
                     }
                     return;
                 }
-                let key = session_key(p.src, p.sport);
+                let key = session_key(src, sport);
                 let sess = match sessions.get_mut(&key) {
                     Some(s) => s,
                     None => return,
                 };
-                if p.flags & FLAG_SYN != 0 {
+                if flags & FLAG_SYN != 0 {
                     return;
                 }
-                if let Some(t) = p.tsval {
+                if let Some(t) = tsval {
                     sess.peer_tsval = t;
                 }
-                if p.payload.is_empty() {
+                if payload_len == 0 {
                     // Keepalive / ACK-only
                     sess.last_activity = now;
                     return;
                 }
-                if p.payload.len() < DATA_OVERHEAD {
+                if payload_len < DATA_OVERHEAD {
                     return;
                 }
                 let ctr = u64::from_be_bytes([
-                    p.payload[0], p.payload[1], p.payload[2], p.payload[3],
-                    p.payload[4], p.payload[5], p.payload[6], p.payload[7],
+                    pkt[payload_off], pkt[payload_off + 1], pkt[payload_off + 2], pkt[payload_off + 3],
+                    pkt[payload_off + 4], pkt[payload_off + 5], pkt[payload_off + 6], pkt[payload_off + 7],
                 ]);
-                let ct_len = p.payload.len() - 8;
+                let ct_off = payload_off + 8;
+                let ct_len = payload_len - 8;
                 if ct_len > MAX_UDP_PAYLOAD + 16 {
                     return;
                 }
-                let mut tmp = [0u8; MAX_UDP_PAYLOAD + 16];
-                tmp[..ct_len].copy_from_slice(&p.payload[8..]);
-                if let Some(plain_len) = open_in_place(&sess.c2s, ctr, &mut tmp[..ct_len]) {
+                // Decrypt in place inside the receive buffer (no temporary copy).
+                if let Some(plain_len) = open_in_place(&sess.c2s, ctr, &mut pkt[ct_off..ct_off + ct_len]) {
                     if sess.replay.accept(ctr) {
-                        sess.rx_seq = p.seq.wrapping_add(p.payload.len() as u32);
+                        sess.rx_seq = seq.wrapping_add(payload_len as u32);
                         sess.last_activity = now;
                         if plain_len == 0 {
                             // Encrypted keepalive from the client (or an old peer's empty
@@ -293,7 +298,7 @@ pub fn run(cfg: ServerCfg) -> io::Result<()> {
                         rx_bytes += plain_len as u64;
                         stat_rx_p += 1;
                         stat_rx_b += plain_len as u64;
-                        let _ = sess.udp.send(&tmp[..plain_len]);
+                        let _ = sess.udp.send(&pkt[ct_off..ct_off + plain_len]);
                     }
                 }
             })?;

@@ -63,10 +63,10 @@ It was written to remove the CPU and packet-rate bottlenecks of `udp2raw` while 
 ## Features
 
 - **Fake TCP transport** — IPv4 + TCP packet with realistic headers, TCP timestamps, sequence/ACK numbers, and a SYN/SYN-ACK/ACK handshake.
-- **Modern cryptography** — **AES-256-GCM** per datagram using the `aes-gcm` crate (hardware AES-NI / PMULL / CLMUL where available), payload counters, AAD `fastcp-v1-data`.
+- **Modern cryptography** — **AES-256-GCM** per datagram using the `aes-gcm` crate (hardware AES-NI on x86_64; ARMv8 PMULL/AES enabled by `.cargo/config.toml` on aarch64), payload counters, AAD `fastcp-v1-data`.
 - **Zero-RTT authentication handshake** — the SYN/SYN-ACK initial sequence numbers are keyed **BLAKE3** values derived from the pre-shared key and handshake timestamps, so invalid peers fail the handshake without an extra round trip.
 - **Replay protection** — 1024-packet sliding anti-replay window per direction.
-- **Batched, low-overhead I/O** — Linux `recvmmsg`/`sendmmsg` with AF_PACKET; macOS `/dev/bpf` multi-record reads; ~2 MB memory footprint.
+- **Batched, low-overhead I/O** — Linux `recvmmsg`/`sendmmsg` with AF_PACKET; macOS `/dev/bpf` multi-record reads; in-place encrypt/decrypt directly in RX/TX buffers (no per-packet copies or buffer zero-fills); ~2 MB memory footprint.
 - **NAT-friendly** — handshake material excludes IP addresses; multiple clients per server; each session gets its own UDP socket to the target.
 - **Keepalive & recovery** — keepalives every 2 s, client re-handshake after 45 s of silence, 60 s server session expiry. Since **v0.2.3** keepalives are **encrypted zero-length data packets** (76 B) instead of bare ACK-only packets, because some Windows firewall/WFP paths drop payload-less TCP ACKs (which caused idle Windows clients to hit the 45 s timeout).
 - **Middlebox/DPI-tolerant framing** — data packets use `ACK` only (no `PSH`) and TCP window `64240`; cumulative ACKs are sent for received data. This avoids a flow stall that occurs with `PSH` + small window.
@@ -150,9 +150,9 @@ client                                   server
 
 ### Platform backends
 
-- **Linux** — RX: `AF_PACKET` `SOCK_DGRAM` bound to the interface, reading batches with `recvmmsg` (8 MB socket buffer requested via `SO_RCVBUFFORCE` when `CAP_NET_ADMIN` permits, falling back to `SO_RCVBUF`; UDP sockets use the same helper). TX: `AF_INET` `SOCK_RAW` + `IPPROTO_RAW` + `IP_HDRINCL`, sending batches with `sendmmsg`.
-- **macOS** — RX: `/dev/bpf*` in immediate mode with a kernel BPF port filter, multiple records per `read()`, handling macOS's 18-byte BPF record header. TX: `IPPROTO_TCP` raw socket with the kernel prepending the IPv4 header (macOS rewrites the protocol field on `IPPROTO_RAW` sockets).
-- **Windows** — **embedded WinDivert 2.2.2**: `WinDivert.dll` and `WinDivert64.sys` are compiled into the executable with `include_bytes!` and extracted to `%LOCALAPPDATA%\fastcp\windivert-2.2.2\`; `WinDivertOpen()` loads the signed WFP driver on demand (Administrator required) and locates the `.sys` next to the DLL. RX runs in a background thread using batched `WinDivertRecvEx` (up to 64 packets per call) into a queue and signals an event on each push; the main loop waits on that event together with per-UDP-socket WSA events via `WaitForMultipleObjects`, so both tunnel RX and local UDP wake it immediately (no timer-tick polling delay; >63 concurrent sessions fall back to short polling). Inbound matching TCP packets are dropped by WinDivert, so the Windows TCP stack never sees them and no firewall rule is needed. TX uses batched `WinDivertSendEx` (up to 255 packets per call) with `WINDIVERT_ADDRESS.Outbound = 1`. Local IPv4 comes from `GetAdaptersInfo` (`iphlpapi.dll`, loaded dynamically); local UDP sockets get larger `SO_RCVBUF`/`SO_SNDBUF` via `setsockopt` (WS2_32). No import library is needed at build time.
+- **Linux** — RX: `AF_PACKET` `SOCK_DGRAM` bound to the interface, reading batches with `recvmmsg` (1 MiB socket buffer requested via `SO_RCVBUFFORCE` when `CAP_NET_ADMIN` permits, falling back to `SO_RCVBUF`; UDP sockets use the same helper). TX: `AF_INET` `SOCK_RAW` + `IPPROTO_RAW` + `IP_HDRINCL`, sending batches with `sendmmsg`.
+- **macOS** — RX: `/dev/bpf*` in immediate mode with a kernel BPF port filter, multiple records per `read()`, handling macOS's 18-byte BPF record header (512 KiB BPF buffer). Data packets are decrypted in place in the receive buffer and encrypted in place in the transmit batch; `.cargo/config.toml` enables ARMv8 AES/PMULL for aarch64 builds. TX: `IPPROTO_TCP` raw socket with the kernel prepending the IPv4 header (macOS rewrites the protocol field on `IPPROTO_RAW` sockets).
+- **Windows** — **embedded WinDivert 2.2.2**: `WinDivert.dll` and `WinDivert64.sys` are compiled into the executable with `include_bytes!` and extracted to `%LOCALAPPDATA%\fastcp\windivert-2.2.2\`; `WinDivertOpen()` loads the signed WFP driver on demand (Administrator required) and locates the `.sys` next to the DLL. RX runs in a background thread using batched `WinDivertRecvEx` (up to 64 packets per call) into a bounded queue (1024 packets / 1 MiB) backed by a reusable buffer pool and signals an event on each batch; the main loop waits on that event together with per-UDP-socket WSA events via `WaitForMultipleObjects`, so both tunnel RX and local UDP wake it immediately (no timer-tick polling delay; >63 concurrent sessions fall back to short polling). Inbound matching TCP packets are dropped by WinDivert, so the Windows TCP stack never sees them and no firewall rule is needed. TX uses batched `WinDivertSendEx` (up to 255 packets per call) with `WINDIVERT_ADDRESS.Outbound = 1`. Local IPv4 comes from `GetAdaptersInfo` (`iphlpapi.dll`, loaded dynamically); local UDP sockets get 1 MiB `SO_RCVBUF`/`SO_SNDBUF` via `setsockopt` (WS2_32); tunnel packets are encrypted/decrypted in place. No import library is needed at build time.
 
 ---
 
@@ -162,9 +162,9 @@ client                                   server
 
    | Platform | Release asset |
    |---|---|
-   | Linux x86_64 | `fastcp-v0.2.4-linux-x86_64.tar.gz` (or raw binary) |
-   | macOS arm64 | `fastcp-v0.2.4-macos-arm64.tar.gz` (or raw binary) |
-   | Windows x86_64 | `fastcp-v0.2.4-windows-x86_64.zip` (contains `fastcp.exe`, `fastcp.conf.example`, WinDivert license/notice) |
+   | Linux x86_64 | `fastcp-v0.2.5-linux-x86_64.tar.gz` (or raw binary) |
+   | macOS arm64 | `fastcp-v0.2.5-macos-arm64.tar.gz` (or raw binary) |
+   | Windows x86_64 | `fastcp-v0.2.5-windows-x86_64.zip` (contains `fastcp.exe`, `fastcp.conf.example`, WinDivert license/notice) |
 
 2. On the **server** (Linux VPS, root), run fastcp pointing at your local UDP service (for example Hysteria2 on `127.0.0.1:8443`).
 3. On the **client**, put `fastcp.conf` next to the executable with the same secret and the server address, then run `fastcp client`.
@@ -332,7 +332,7 @@ stats = true
 
 > **Windows backend (v0.2.0+):** embedded WinDivert 2.2.2 — **no Npcap/WinPcap or separate installer is required**. Since v0.2.1 the exe embeds a `requireAdministrator` manifest (UAC prompt on launch) and, when double-clicked with `fastcp.conf` beside it, starts directly in client mode. The signed `WinDivert.dll` and `WinDivert64.sys` are built into `fastcp.exe` and extracted on first run to `%LOCALAPPDATA%\fastcp\windivert-2.2.2\` (with the LGPL license file). `WinDivertOpen()` installs/loads the driver automatically. **Administrator is required**; until v0.2.0 Windows support used Npcap, which is no longer used.
 
-1. Download `fastcp-v0.2.4-windows-x86_64.zip` from [Releases](https://github.com/tje3d/fastcp/releases/latest) and extract it. You get:
+1. Download `fastcp-v0.2.5-windows-x86_64.zip` from [Releases](https://github.com/tje3d/fastcp/releases/latest) and extract it. You get:
    - `fastcp.exe` (embedded WinDivert 2.2.2, x64)
    - `fastcp.conf.example`
    - `LICENSE`, `LICENSE-WinDivert.txt`, `NOTICE-WinDivert.md`
@@ -377,7 +377,7 @@ stats = true
 
 4. **No firewall rule or Npcap is needed.** WinDivert intercepts and drops the inbound fake-TCP packets before the Windows TCP stack, so Windows never answers with RSTs. Windows Firewall must still allow the chosen fake-TCP port through the network path if outbound/inbound filtering is enforced at the edge (the packets are injected at the network layer).
 
-> **Status note:** the Windows backend is cross-compiled with **MSVC (`x86_64-pc-windows-msvc`, static CRT)** using `cargo-xwin` + `clang-cl`/`llvm-lib`/`llvm-windres` + `lld-link` (see [Cross-compile for Windows x86_64 with MSVC](#cross-compile-for-windows-x86_64-with-msvc-from-macoslinux)). The resulting PE imports only `KERNEL32.dll`, `WS2_32.dll`, `bcryptprimitives.dll`, `ntdll.dll` and `api-ms-win-core-synch-l1-2-0.dll` (no `VCRUNTIME140.dll`, no UCRT `api-ms-win-crt-*`, no `wpcap.dll`). It has not yet been runtime-tested on a physical Windows machine in the development environment. **v0.2.3** makes idle keepalives encrypted zero-length data packets (not bare ACK-only), addressing the Windows-only `no inbound traffic for 45s, re-handshaking` idle disconnects reported on v0.2.x. **v0.2.4** makes the Windows wait event-driven (`WaitForMultipleObjects` on the WinDivert RX event plus WSA events for local UDP sockets), removing the ~10 ms latency penalty caused by 2 ms `WSAPoll` timeouts being quantized to the default ~15.6 ms Windows timer tick. WinDivert (2.2.2) itself is a mature, signed WFP driver, but if something does not work, run with `FASTCP_DEBUG=1` (`$env:FASTCP_DEBUG=1`) and open an issue with the output. `FASTCP_DEBUG=1` prints the extraction directory, filters, and WinDivert errors. On first run the driver service `WinDivert` is installed automatically; to remove it: `sc.exe stop WinDivert` then `sc.exe delete WinDivert` (or delete the extracted files and reboot).
+> **Status note:** the Windows backend is cross-compiled with **MSVC (`x86_64-pc-windows-msvc`, static CRT)** using `cargo-xwin` + `clang-cl`/`llvm-lib`/`llvm-windres` + `lld-link` (see [Cross-compile for Windows x86_64 with MSVC](#cross-compile-for-windows-x86_64-with-msvc-from-macoslinux)). The resulting PE imports only `KERNEL32.dll`, `WS2_32.dll`, `bcryptprimitives.dll`, `ntdll.dll` and `api-ms-win-core-synch-l1-2-0.dll` (no `VCRUNTIME140.dll`, no UCRT `api-ms-win-crt-*`, no `wpcap.dll`). It has not yet been runtime-tested on a physical Windows machine in the development environment. **v0.2.3** makes idle keepalives encrypted zero-length data packets (not bare ACK-only), addressing the Windows-only `no inbound traffic for 45s, re-handshaking` idle disconnects reported on v0.2.x. **v0.2.4** makes the Windows wait event-driven (`WaitForMultipleObjects` on the WinDivert RX event plus WSA events for local UDP sockets), removing the ~10 ms latency penalty caused by 2 ms `WSAPoll` timeouts being quantized to the default ~15.6 ms Windows timer tick. **v0.2.5** enables ARMv8 crypto on macOS arm64, encrypts/decrypts in place without per-packet copies, pools the WinDivert RX queue, and tunes socket/BPF/WinDivert buffers for lower worst-case latency. WinDivert (2.2.2) itself is a mature, signed WFP driver, but if something does not work, run with `FASTCP_DEBUG=1` (`$env:FASTCP_DEBUG=1`) and open an issue with the output. `FASTCP_DEBUG=1` prints the extraction directory, filters, and WinDivert errors. On first run the driver service `WinDivert` is installed automatically; to remove it: `sc.exe stop WinDivert` then `sc.exe delete WinDivert` (or delete the extracted files and reboot).
 
 ### Client on macOS
 
@@ -521,6 +521,8 @@ Other UDP VPNs work the same way: point their client-side server address at fast
 | Client CPU | ~48–50% at 150 Mbps down; 10–12% at 60 Mbps up |
 | Binary size | Linux ~501 KB (513 KB with current changes) · macOS ~433 KB · Windows ~663 KB (MSVC static CRT + embedded WinDivert DLL+SYS ≈ 138 KB) |
 
+> The measured table above is from the v0.2.4 benchmark run; v0.2.5 changes crypto placement/buffering and has not been re-benchmarked yet.
+
 ### Sustained path shaping (observed)
 
 The tested path gives a fake-TCP flow a short burst (~150–200 Mbps for ~2 s at 1400–1408 B payload), then settles to **~110–113 Mbps** sustained. Larger outer packets (≥1492 B) fall off a cliff (~62 Mbps). A lab experiment that replaced the download payload with TLS-application-data-style records (`17 03 03 ...`) produced the same sustained 112 Mbps, and a pattern payload produced 110 Mbps, so this shaping is not simple payload-signature filtering; obfuscating the payload alone does not remove it. Real TCP (Snell direct, 337–340 Mbps) and real UDP (Hysteria2 direct, up to ~460 Mbps) are not subject to this fake-TCP shaping.
@@ -573,7 +575,7 @@ The official Windows release is built with the **MSVC** toolchain (`x86_64-pc-wi
 ./scripts/build-windows.sh
 ```
 
-The script installs `cargo-xwin` and the `x86_64-pc-windows-msvc` target if missing, then runs `cargo xwin build --release --locked --target x86_64-pc-windows-msvc` with `RUSTFLAGS="-C target-feature=+crt-static -C link-arg=/ignore:4099"` and packages `dist/fastcp-v0.2.4-windows-x86_64.exe` + `.zip`.
+The script installs `cargo-xwin` and the `x86_64-pc-windows-msvc` target if missing, then runs `cargo xwin build --release --locked --target x86_64-pc-windows-msvc` with `RUSTFLAGS="-C target-feature=+crt-static -C link-arg=/ignore:4099"` and packages `dist/fastcp-v0.2.5-windows-x86_64.exe` + `.zip`.
 
 Requirements:
 - `rustup` + `cargo-xwin` (the script installs `cargo-xwin` if missing).
@@ -600,13 +602,13 @@ Output: `target/x86_64-pc-windows-gnu/release/fastcp.exe`.
 
 ### Release artifacts
 
-Version `v0.2.4` artifacts attached to the GitHub Release:
+Version `v0.2.5` artifacts attached to the GitHub Release:
 
 | Asset | Contents |
 |---|---|
-| `fastcp-v0.2.4-linux-x86_64` / `.tar.gz` | Linux binary (+ `fastcp.conf.example`, docs) |
-| `fastcp-v0.2.4-macos-arm64` / `.tar.gz` | macOS arm64 binary (+ docs) |
-| `fastcp-v0.2.4-windows-x86_64.exe` / `.zip` | MSVC static-CRT Windows binary (`fastcp.exe` with embedded WinDivert 2.2.2 + `fastcp.conf.example` + licenses/notices) |
+| `fastcp-v0.2.5-linux-x86_64` / `.tar.gz` | Linux binary (+ `fastcp.conf.example`, docs) |
+| `fastcp-v0.2.5-macos-arm64` / `.tar.gz` | macOS arm64 binary (+ docs) |
+| `fastcp-v0.2.5-windows-x86_64.exe` / `.zip` | MSVC static-CRT Windows binary (`fastcp.exe` with embedded WinDivert 2.2.2 + `fastcp.conf.example` + licenses/notices) |
 | `SHA256SUMS` | SHA-256 checksums for all assets |
 
 ---
@@ -639,7 +641,7 @@ Version `v0.2.4` artifacts attached to the GitHub Release:
 - **Handshake material** excludes IPs and (since v0.1.2, handshake v2) **ports**, so cookies/ISNs and session keys are bound only to the PSK and handshake timestamps. This supports NAT and upstream source-port rewriting; servers still accept legacy v1 (port-bound) clients for backward compatibility, so upgrade all clients to v0.2.0 to get port-independent handshakes.
 - **Privileges:** raw packet I/O requires root/Administrator. Run fastcp on a dedicated host/VM or under a dedicated service account with only the needed capabilities where possible. Do not run untrusted code on a machine whose fastcp key or `/etc/systemd/system/fastcp.service` is readable.
 - **Traffic analysis:** fake TCP makes the flow look like TCP to simple filters, but it is not a guarantee of stealth against deep packet inspection. Use obfuscation at the tunneled protocol layer (e.g. Hysteria2 salamander) if needed.
-- **No reliability or congestion control:** fastcp forwards UDP datagrams without retransmission, duplication, or FEC; any loss on the outer path passes through to the inner flow, so use a reliable inner protocol (QUIC/Hysteria2/TCP) or tolerate loss. Under overload, kernel socket buffers still drop; the Linux build requests large buffers with `SO_RCVBUFFORCE` (root/CAP_NET_ADMIN) so they are not silently clamped to small `net.core.rmem_max`/`wmem_max` defaults.
+- **No reliability or congestion control:** fastcp forwards UDP datagrams without retransmission, duplication, or FEC; any loss on the outer path passes through to the inner flow, so use a reliable inner protocol (QUIC/Hysteria2/TCP) or tolerate loss. Under overload, kernel socket buffers still drop; the Linux build requests 1 MiB socket buffers with `SO_RCVBUFFORCE`/`SO_SNDBUFFORCE` (root/CAP_NET_ADMIN) so they are not silently clamped to small `net.core.rmem_max`/`wmem_max` defaults.
 
 ---
 

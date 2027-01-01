@@ -9,6 +9,20 @@ use std::net::Ipv4Addr;
 #[cfg(not(windows))]
 use std::os::raw::{c_int, c_void};
 
+/// Cached debug-flag lookup: `std::env::var_os` was being called in the hot
+/// receive loop on macOS and per iteration on the client.
+pub fn debug_enabled() -> bool {
+    static DEBUG: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *DEBUG.get_or_init(|| std::env::var_os("FASTCP_DEBUG").is_some())
+}
+
+/// Target kernel buffer size for raw/UDP sockets. Kept at 1 MiB (instead of the
+/// earlier 4–8 MiB) to limit worst-case queueing latency under load: at
+/// 110 Mbps, 1 MiB is roughly 70 ms of buffered data, while still absorbing
+/// several batches of 64 × 1500 B packets. Per-session server UDP sockets also
+/// multiply by session count, so smaller buffers save kernel memory as well.
+pub const SOCKET_BUFFER_BYTES: i32 = 1024 * 1024;
+
 #[derive(Clone, Copy)]
 #[cfg_attr(not(windows), allow(dead_code))]
 pub enum RxFilter {
@@ -24,20 +38,22 @@ struct TxMeta {
 
 pub struct TxBatch {
     data: Vec<u8>,
+    used: usize,
     meta: Vec<TxMeta>,
 }
 
 impl TxBatch {
     pub fn new() -> Self {
         TxBatch {
-            data: Vec::with_capacity(64 * 1500),
+            data: vec![0u8; 64 * 1500],
+            used: 0,
             meta: Vec::with_capacity(64),
         }
     }
 
     #[inline]
     pub fn clear(&mut self) {
-        self.data.clear();
+        self.used = 0;
         self.meta.clear();
     }
 
@@ -47,15 +63,44 @@ impl TxBatch {
     }
 
     /// Reserve `cap` bytes and let `build` write the packet; it returns the used length.
+    /// The backing buffer is initialized once and reused, so this does not zero-fill
+    /// (`Vec::resize`/`truncate` in the previous implementation did) for every packet.
     #[inline]
     pub fn push<F: FnOnce(&mut [u8]) -> usize>(&mut self, dst: Ipv4Addr, cap: usize, build: F) {
-        let off = self.data.len();
-        self.data.resize(off + cap, 0);
+        let off = self.used;
+        if off + cap > self.data.len() {
+            let new_len = (off + cap).next_power_of_two().max(64 * 1500);
+            self.data.resize(new_len, 0);
+        }
         let len = build(&mut self.data[off..off + cap]);
         debug_assert!(len <= cap && len > 0);
-        self.data.truncate(off + len);
+        self.used = off + len;
         self.meta.push(TxMeta { off: off as u32, len: len as u32, dst });
     }
+}
+
+#[cfg(target_os = "macos")]
+#[inline]
+fn ipv4_offset(frame: &[u8]) -> Option<usize> {
+    if frame.len() < 34 {
+        return None;
+    }
+    let mut et = u16::from_be_bytes([frame[12], frame[13]]);
+    let mut off = 14usize;
+    if et == 0x8100 {
+        if frame.len() < 38 {
+            return None;
+        }
+        et = u16::from_be_bytes([frame[16], frame[17]]);
+        off = 18;
+    }
+    if et != 0x0800 {
+        return None;
+    }
+    if frame.len() < off + 20 || (frame[off] >> 4) != 4 {
+        return None;
+    }
+    Some(off)
 }
 
 #[cfg(not(windows))]
@@ -133,32 +178,6 @@ pub fn tune_udp(udp: &std::net::UdpSocket, size: i32) {
     set_socket_buffer(fd, libc::SO_SNDBUF, size);
 }
 
-/// Strip Ethernet (and optional 802.1Q VLAN) header, returning the IPv4 packet.
-#[cfg(target_os = "macos")]
-#[inline]
-fn strip_ethernet(frame: &[u8]) -> Option<&[u8]> {
-    if frame.len() < 34 {
-        return None;
-    }
-    let mut et = u16::from_be_bytes([frame[12], frame[13]]);
-    let mut off = 14usize;
-    if et == 0x8100 {
-        if frame.len() < 38 {
-            return None;
-        }
-        et = u16::from_be_bytes([frame[16], frame[17]]);
-        off = 18;
-    }
-    if et != 0x0800 {
-        return None;
-    }
-    let ip = &frame[off..];
-    if ip.len() < 20 || (ip[0] >> 4) != 4 {
-        return None;
-    }
-    Some(ip)
-}
-
 #[cfg(target_os = "linux")]
 mod imp {
     use super::*;
@@ -206,7 +225,7 @@ mod imp {
                     libc::close(rx_fd);
                     return Err(e);
                 }
-                super::set_socket_buffer(rx_fd, libc::SO_RCVBUF, 8 * 1024 * 1024);
+                super::set_socket_buffer(rx_fd, libc::SO_RCVBUF, SOCKET_BUFFER_BYTES);
 
                 let tx_fd = libc::socket(libc::AF_INET, libc::SOCK_RAW | libc::SOCK_CLOEXEC, libc::IPPROTO_RAW);
                 if tx_fd < 0 {
@@ -221,7 +240,7 @@ mod imp {
                     libc::close(tx_fd);
                     return Err(e);
                 }
-                super::set_socket_buffer(tx_fd, libc::SO_SNDBUF, 8 * 1024 * 1024);
+                super::set_socket_buffer(tx_fd, libc::SO_SNDBUF, SOCKET_BUFFER_BYTES);
 
                 let mut rx_bufs = Box::new([[0u8; RX_BUF_SIZE]; RX_BATCH]);
                 let mut rx_iovs: Box<[libc::iovec; RX_BATCH]> = Box::new([libc::iovec { iov_base: std::ptr::null_mut(), iov_len: 0 }; RX_BATCH]);
@@ -250,7 +269,7 @@ mod imp {
             self.rx_fd
         }
 
-        pub fn recv_packets<F: FnMut(&[u8])>(&mut self, mut f: F) -> io::Result<usize> {
+        pub fn recv_packets<F: FnMut(&mut [u8])>(&mut self, mut f: F) -> io::Result<usize> {
             let n = unsafe {
                 libc::recvmmsg(
                     self.rx_fd,
@@ -269,11 +288,12 @@ mod imp {
             }
             let mut count = 0usize;
             let _ = &self.rx_iovs;
-            for i in 0..n as usize {
+            let total = n as usize;
+            for i in 0..total {
                 let len = self.rx_msgs[i].msg_len as usize;
                 if len > 0 {
                     let len = len.min(RX_BUF_SIZE);
-                    f(&self.rx_bufs[i][..len]);
+                    f(&mut self.rx_bufs[i][..len]);
                     count += 1;
                 }
             }
@@ -432,8 +452,9 @@ mod imp {
                     return Err(last_err);
                 }
 
-                // Buffer length must be set before BIOCSETIF.
-                let mut buf_len: u32 = 1 << 20;
+                // Buffer length must be set before BIOCSETIF. 512 KiB bounds BPF
+                // queueing latency (~25 ms at 110 Mbps) while still holding a burst.
+                let mut buf_len: u32 = 1 << 19;
                 if libc::ioctl(fd, BIOCSBLEN, &mut buf_len) < 0 {
                     buf_len = 1 << 18;
                     if libc::ioctl(fd, BIOCSBLEN, &mut buf_len) < 0 {
@@ -491,7 +512,7 @@ mod imp {
                 }
                 // On macOS, raw IP sockets take the IP header by default; setting IP_HDRINCL
                 // makes sendto() fail with EINVAL, so leave it unset.
-                let snd_sz: c_int = 4 * 1024 * 1024;
+                let snd_sz: c_int = SOCKET_BUFFER_BYTES;
                 libc::setsockopt(tx_fd, libc::SOL_SOCKET, libc::SO_SNDBUF, &snd_sz as *const _ as *const c_void, 4);
 
                 let bpf_buf = vec![0u8; (actual_blen as usize).max(1 << 16)];
@@ -504,17 +525,19 @@ mod imp {
             self.rx_fd
         }
 
-        pub fn recv_packets<F: FnMut(&[u8])>(&mut self, mut f: F) -> io::Result<usize> {
+        pub fn recv_packets<F: FnMut(&mut [u8])>(&mut self, mut f: F) -> io::Result<usize> {
             let mut count = 0usize;
+            let buflen = self.bpf_buf.len();
+            let debug = debug_enabled();
             for _ in 0..16 {
                 let n = unsafe {
                     libc::read(
                         self.rx_fd,
                         self.bpf_buf.as_mut_ptr() as *mut c_void,
-                        self.bpf_buf.len(),
+                        buflen,
                     )
                 };
-                if std::env::var_os("FASTCP_DEBUG").is_some() {
+                if debug {
                     eprintln!("[raw mac rx] read={} err={:?}", n, if n < 0 { io::Error::last_os_error().raw_os_error() } else { None });
                 }
                 if n < 0 {
@@ -531,7 +554,7 @@ mod imp {
                     break;
                 }
                 let n = n as usize;
-                let buf = &self.bpf_buf;
+                let buf = &mut self.bpf_buf;
                 let mut off = 0usize;
                 while off + 20 <= n {
                     let caplen = u32::from_ne_bytes([buf[off + 8], buf[off + 9], buf[off + 10], buf[off + 11]]) as usize;
@@ -539,8 +562,10 @@ mod imp {
                     if hdrlen < 18 || off + hdrlen + caplen > n {
                         break;
                     }
-                    let frame = &buf[off + hdrlen..off + hdrlen + caplen];
-                    if let Some(ip) = strip_ethernet(frame) {
+                    let frame_start = off + hdrlen;
+                    let frame_end = frame_start + caplen;
+                    if let Some(ip_off) = ipv4_offset(&buf[frame_start..frame_end]) {
+                        let ip = &mut buf[frame_start + ip_off..frame_end];
                         f(ip);
                         count += 1;
                     }
@@ -550,7 +575,7 @@ mod imp {
                     }
                     off += adv;
                 }
-                if n < self.bpf_buf.len() {
+                if n < buflen {
                     // Immediate mode returns after available packets; try again until EAGAIN.
                     continue;
                 }

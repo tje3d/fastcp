@@ -131,7 +131,7 @@ dependencies = [
 
 [[package]]
 name = "fastcp"
-version = "0.2.4"
+version = "0.2.5"
 dependencies = [
  "aes-gcm",
  "blake3",

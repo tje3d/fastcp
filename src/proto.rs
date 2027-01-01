@@ -45,6 +45,8 @@ pub struct ParsedTcp<'a> {
     pub flags: u8,
     pub tsval: Option<u32>,
     pub tsecr: Option<u32>,
+    /// Byte offset of `payload` within the original packet buffer.
+    pub payload_off: usize,
     pub payload: &'a [u8],
 }
 
@@ -81,12 +83,10 @@ fn tcp_checksum(src: Ipv4Addr, dst: Ipv4Addr, tcp: &[u8]) -> u16 {
     csum_fold(sum)
 }
 
-/// Build one IPv4+TCP packet into `buf`, returning its total length.
-pub fn build_packet(buf: &mut [u8], spec: &PacketSpec, payload: &[u8]) -> usize {
+/// Write IPv4 + TCP headers (including options) into `buf`. The TCP checksum
+/// field is left zero; the caller fills it after the payload is in place.
+fn write_headers(buf: &mut [u8], spec: &PacketSpec, tcp_hdr_len: usize, total: usize) {
     let is_syn = spec.flags & FLAG_SYN != 0;
-    let tcp_hdr_len = if is_syn { 44 } else { 32 };
-    let total = 20 + tcp_hdr_len + payload.len();
-    assert!(total <= buf.len() && total <= MAX_PACKET);
     let ip_id = IP_ID.fetch_add(1, Ordering::Relaxed);
     // IPv4 header
     buf[..20].fill(0);
@@ -136,9 +136,48 @@ pub fn build_packet(buf: &mut [u8], spec: &PacketSpec, payload: &[u8]) -> usize 
         o[4..8].copy_from_slice(&spec.tsval.to_be_bytes());
         o[8..12].copy_from_slice(&spec.tsecr.to_be_bytes());
     }
-    buf[20 + tcp_hdr_len..total].copy_from_slice(payload);
+}
+
+#[inline]
+fn finish_checksum(buf: &mut [u8], spec: &PacketSpec, total: usize) {
     let csum = tcp_checksum(spec.src, spec.dst, &buf[20..total]);
     buf[36..38].copy_from_slice(&csum.to_be_bytes());
+}
+
+/// Build one IPv4+TCP packet into `buf`, returning its total length.
+pub fn build_packet(buf: &mut [u8], spec: &PacketSpec, payload: &[u8]) -> usize {
+    let is_syn = spec.flags & FLAG_SYN != 0;
+    let tcp_hdr_len = if is_syn { 44 } else { 32 };
+    let total = 20 + tcp_hdr_len + payload.len();
+    assert!(total <= buf.len() && total <= MAX_PACKET);
+    write_headers(buf, spec, tcp_hdr_len, total);
+    buf[20 + tcp_hdr_len..total].copy_from_slice(payload);
+    finish_checksum(buf, spec, total);
+    total
+}
+
+/// Build a complete encrypted data packet (header + counter + ciphertext + tag)
+/// directly into `buf`, encrypting in place so no intermediate buffer or copy is
+/// needed. Returns the total IPv4 packet length.
+pub fn build_data_packet(
+    buf: &mut [u8],
+    spec: &PacketSpec,
+    cipher: &Aes256Gcm,
+    ctr: u64,
+    payload: &[u8],
+) -> usize {
+    const TCP_HDR_LEN: usize = 32;
+    const WIRE_OFF: usize = 20 + TCP_HDR_LEN;
+    let plain_len = payload.len();
+    let wire_len = 8 + plain_len + 16;
+    let total = WIRE_OFF + wire_len;
+    assert!(plain_len <= MAX_UDP_PAYLOAD && total <= buf.len() && total <= MAX_PACKET);
+    write_headers(buf, spec, TCP_HDR_LEN, total);
+    buf[WIRE_OFF..WIRE_OFF + 8].copy_from_slice(&ctr.to_be_bytes());
+    buf[WIRE_OFF + 8..WIRE_OFF + 8 + plain_len].copy_from_slice(payload);
+    let sealed = seal_in_place(cipher, ctr, &mut buf[WIRE_OFF + 8..WIRE_OFF + 8 + plain_len + 16], plain_len);
+    debug_assert_eq!(sealed, plain_len + 16);
+    finish_checksum(buf, spec, total);
     total
 }
 
@@ -166,7 +205,17 @@ pub fn parse_packet(pkt: &[u8]) -> Option<ParsedTcp<'_>> {
     }
     let mut tsval = None;
     let mut tsecr = None;
-    if doff > 20 {
+    if doff == 32
+        && tcp.len() >= 32
+        && tcp[20] == 1
+        && tcp[21] == 1
+        && tcp[22] == 8
+        && tcp[23] == 10
+    {
+        // Fast path: the fixed `NOP,NOP,TS(val,ecr)` data-packet option layout.
+        tsval = Some(u32::from_be_bytes([tcp[24], tcp[25], tcp[26], tcp[27]]));
+        tsecr = Some(u32::from_be_bytes([tcp[28], tcp[29], tcp[30], tcp[31]]));
+    } else if doff > 20 {
         let mut i = 20;
         while i < doff {
             match tcp[i] {
@@ -189,6 +238,7 @@ pub fn parse_packet(pkt: &[u8]) -> Option<ParsedTcp<'_>> {
             }
         }
     }
+    let payload_off = ihl + doff;
     Some(ParsedTcp {
         src: Ipv4Addr::new(pkt[12], pkt[13], pkt[14], pkt[15]),
         dst: Ipv4Addr::new(pkt[16], pkt[17], pkt[18], pkt[19]),
@@ -199,7 +249,8 @@ pub fn parse_packet(pkt: &[u8]) -> Option<ParsedTcp<'_>> {
         flags: tcp[13],
         tsval,
         tsecr,
-        payload: &tcp[doff..],
+        payload_off,
+        payload: &pkt[payload_off..total],
     })
 }
 
@@ -338,16 +389,41 @@ pub fn open_in_place(cipher: &Aes256Gcm, ctr: u64, buf: &mut [u8]) -> Option<usi
 }
 
 /// Sliding replay window of 1024 packet counters.
+///
+/// Stored as a ring of 1024 bits: sequence `max - d` lives at bit position
+/// `(pos + 1024 - d) & 1023`. Advancing `max` by the common 1-packet step is
+/// O(1) (no whole-window shift); larger advances clear only the newly skipped
+/// bits.
 #[derive(Clone)]
 pub struct ReplayWindow {
     init: bool,
     max: u64,
     bits: [u64; 16],
+    pos: u16,
 }
 
 impl ReplayWindow {
     pub fn new() -> Self {
-        ReplayWindow { init: false, max: 0, bits: [0; 16] }
+        ReplayWindow { init: false, max: 0, bits: [0; 16], pos: 0 }
+    }
+
+    #[inline]
+    fn clear_range(&mut self, start: usize, len: usize) {
+        let mut p = start & 1023;
+        let mut left = len;
+        while left > 0 {
+            let word = p >> 6;
+            let bit = p & 63;
+            let take = left.min(64 - bit);
+            let mask = if take == 64 {
+                u64::MAX
+            } else {
+                ((1u64 << take) - 1) << bit
+            };
+            self.bits[word] &= !mask;
+            p = (p + take) & 1023;
+            left -= take;
+        }
     }
 
     pub fn accept(&mut self, seq: u64) -> bool {
@@ -355,6 +431,7 @@ impl ReplayWindow {
             self.init = true;
             self.max = seq;
             self.bits = [0; 16];
+            self.pos = 0;
             self.bits[0] = 1;
             return true;
         }
@@ -362,40 +439,33 @@ impl ReplayWindow {
             let diff = seq - self.max;
             if diff >= 1024 {
                 self.bits = [0; 16];
+                self.pos = 0;
             } else {
-                self.shift(diff as usize);
+                let diff = diff as usize;
+                let old_pos = self.pos as usize;
+                if diff > 1 {
+                    // The positions for new distances 1..=diff-1 must be empty.
+                    self.clear_range(old_pos + 1, diff - 1);
+                }
+                self.pos = ((old_pos + diff) & 1023) as u16;
             }
             self.max = seq;
-            self.bits[0] |= 1;
+            let p = self.pos as usize;
+            self.bits[p >> 6] |= 1u64 << (p & 63);
             true
         } else {
-            let d = (self.max - seq) as usize;
+            let d = self.max - seq;
             if d >= 1024 {
                 return false;
             }
-            let w = d / 64;
-            let b = d % 64;
-            if (self.bits[w] >> b) & 1 == 1 {
+            let p = (self.pos as usize + 1024 - d as usize) & 1023;
+            let word = p >> 6;
+            let bit = p & 63;
+            if (self.bits[word] >> bit) & 1 == 1 {
                 return false;
             }
-            self.bits[w] |= 1u64 << b;
+            self.bits[word] |= 1u64 << bit;
             true
-        }
-    }
-
-    fn shift(&mut self, n: usize) {
-        let ws = n / 64;
-        let bs = n % 64;
-        let old = self.bits;
-        for i in (0..16).rev() {
-            let mut v = 0u64;
-            if i >= ws {
-                v = old[i - ws] << bs;
-                if bs > 0 && i > ws {
-                    v |= old[i - ws - 1] >> (64 - bs);
-                }
-            }
-            self.bits[i] = v;
         }
     }
 }
@@ -489,6 +559,42 @@ mod tests {
     }
 
     #[test]
+    fn data_packet_roundtrip() {
+        let cipher = make_cipher(&[7u8; 32]);
+        let spec = PacketSpec {
+            src: Ipv4Addr::new(10, 0, 0, 1),
+            dst: Ipv4Addr::new(10, 0, 0, 2),
+            sport: 12345,
+            dport: 8080,
+            seq: 111,
+            ack: 222,
+            flags: FLAG_ACK,
+            tsval: 0x11223344,
+            tsecr: 0x55667788,
+        };
+        let payload = b"in-place encrypted payload";
+        let mut buf = [0u8; 1500];
+        let n = build_data_packet(&mut buf, &spec, &cipher, 42, payload);
+        assert_eq!(n, 20 + 32 + 8 + payload.len() + 16);
+        let p = parse_packet(&buf[..n]).unwrap();
+        assert_eq!(p.flags, FLAG_ACK);
+        assert_eq!(p.tsval, Some(0x11223344));
+        assert_eq!(p.tsecr, Some(0x55667788));
+        assert_eq!(p.payload_off, 52);
+        assert_eq!(p.payload.len(), 8 + payload.len() + 16);
+        let ctr = u64::from_be_bytes(p.payload[..8].try_into().unwrap());
+        assert_eq!(ctr, 42);
+        // Valid TCP checksum means the folding over pseudo-header + segment is 0.
+        assert_eq!(tcp_checksum(spec.src, spec.dst, &buf[20..n]), 0);
+        let mut wire = p.payload[8..].to_vec();
+        let plain_len = open_in_place(&cipher, ctr, &mut wire).unwrap();
+        assert_eq!(&wire[..plain_len], payload);
+        // Wrong counter fails authentication.
+        let mut bad = wire.clone();
+        assert!(open_in_place(&cipher, ctr + 1, &mut bad).is_none());
+    }
+
+    #[test]
     fn replay_window() {
         let mut w = ReplayWindow::new();
         assert!(w.accept(0));
@@ -502,5 +608,42 @@ mod tests {
         assert!(!w.accept(1099));
         assert!(!w.accept(50));
         assert!(w.accept(1101));
+    }
+
+    #[test]
+    fn replay_window_matches_reference() {
+        use std::collections::BTreeSet;
+        let mut w = ReplayWindow::new();
+        let mut seen: BTreeSet<u64> = BTreeSet::new();
+        let mut max: Option<u64> = None;
+        let mut x: u64 = 0x9e3779b97f4a7c15;
+        for _ in 0..50_000 {
+            x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            let seq = (x >> 33) % 3000;
+            let expected = match max {
+                None => true,
+                Some(m) => {
+                    if seq > m {
+                        true
+                    } else if m - seq >= 1024 {
+                        false
+                    } else {
+                        !seen.contains(&seq)
+                    }
+                }
+            };
+            assert_eq!(w.accept(seq), expected, "seq={} max={:?}", seq, max);
+            if expected {
+                max = Some(match max {
+                    Some(m) if seq > m => {
+                        seen.retain(|&s| seq - s < 1024);
+                        seq
+                    }
+                    Some(m) => m,
+                    None => seq,
+                });
+                seen.insert(seq);
+            }
+        }
     }
 }
