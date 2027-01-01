@@ -1,90 +1,157 @@
 # fastcp
 
-**A high-performance UDP-over-fake-TCP/ICMP tunnel in Rust — a drop-in, much faster alternative to `udp2raw` fake-TCP and ICMP raw modes.**
+**A high-performance UDP-over-fake-TCP and ICMP tunnel in Rust — a faster, more efficient alternative to `udp2raw`.**
 
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 ![Rust](https://img.shields.io/badge/rust-1.77%2B-orange.svg)
 ![Platforms](https://img.shields.io/badge/platform-Linux%20%7C%20macOS%20%7C%20Windows-informational)
 [![Release](https://img.shields.io/github/v/release/tje3d/fastcp)](https://github.com/tje3d/fastcp/releases)
 
-`fastcp` carries UDP datagrams inside IPv4 **fake TCP** packets (default) or **ICMP Echo Request/Reply** packets (opt-in, `--mode icmp`) using raw sockets on Linux/macOS and embedded WinDivert on Windows. It is a **transport tunnel**, not a VPN by itself: point any UDP application or VPN (Hysteria2, WireGuard, DNS, game traffic, …) at `fastcp` on the client, and the server forwards those datagrams to a local UDP target such as Hysteria2. A single server process can serve fake-TCP and ICMP clients at the same time (`fastcp server --mode both`), while each client process uses one transport (`--mode tcp` or `--mode icmp`).
+`fastcp` carries UDP datagrams inside IPv4 packets that look like **fake TCP** (default) or **ICMP Echo Request/Reply** (opt-in). It is a transport tunnel, not a VPN by itself: point any UDP application or VPN — Hysteria2, WireGuard, DNS, game traffic — at `fastcp` on the client, and the server forwards the datagrams to a local UDP service.
 
-It was written to remove the CPU and packet-rate bottlenecks of `udp2raw` while keeping the same fake-TCP transport model and adding a lightweight ICMP transport.
+It was designed to remove the CPU, packet-rate, and MTU bottlenecks of `udp2raw`, while preserving a simple deployment model and supporting both fake-TCP and ICMP from a single server process.
 
 ---
 
 ## Table of Contents
 
-- [Why fastcp?](#why-fastcp)
 - [Features](#features)
 - [Platform Support](#platform-support)
-- [How It Works](#how-it-works)
 - [Quick Start](#quick-start)
+- [How It Works](#how-it-works)
 - [Server Setup](#server-setup)
 - [Client Setup](#client-setup)
-- [Client Configuration File](#client-configuration-file)
 - [Running a VPN over fastcp (Hysteria2 Example)](#running-a-vpn-over-fastcp-hysteria2-example)
-- [Performance](#performance)
-- [Building from Source](#building-from-source)
-- [Troubleshooting](#troubleshooting)
+- [Performance and Resource Usage](#performance-and-resource-usage)
+- [fastcp vs udp2raw](#fastcp-vs-udp2raw)
 - [Security Notes](#security-notes)
 - [Limitations](#limitations)
-- [License](#license)
-
----
-
-## Why fastcp?
-
-`udp2raw --raw-mode faketcp` is reliable but CPU-bound on a single core, uses software AES-CBC + HMAC-SHA1 per packet, and degrades sharply when the outer packet exceeds roughly 1375 bytes. `fastcp` was designed from scratch around modern I/O and crypto:
-
-| Path (same server link, TCP 8080) | Download | Upload |
-|---|---|---|
-| **fastcp**, 1400 B UDP payload (8 s sustained) | ~150 Mbps for first 2 s, then **~110–113 Mbps sustained** | ~58–69 Mbps |
-| **fastcp**, 1400 B payload (short burst) | 150 → 150, 200 → 181 Mbps for ~2 s | 60 → 60 Mbps |
-| **fastcp**, 1424 B payload | **~60–63 Mbps** (outer 1500 B collapses on the 1492 B path MTU) | ~0–60 Mbps |
-| Hysteria2 over fastcp, 1400 B cap, PMTU enabled (`up: 50`, `down: 120–140`) | **~85–94 Mbps** | ~46–58 Mbps |
-| `udp2raw` raw, 1200 B payload | 143 Mbps | ~80 Mbps |
-| `udp2raw` raw, 1400 B payload | 83 Mbps | ~0 Mbps |
-| Snell (KCP) inside `udp2raw` | 58.9 / 53.5 Mbps | 51.7 / 37.9 Mbps |
-| Hysteria2 (QUIC) inside `udp2raw` | 53.5–56.8 Mbps | 53.3–71.6 Mbps |
-| Snell direct (real TCP, no tunnel) | 337–340 Mbps | 51–82 Mbps |
-| Hysteria2 direct (real UDP, no tunnel) | up to ~460 Mbps | line-limited |
-
-- **≈2× faster sustained** than Hysteria2/Snell inside `udp2raw` on the same link (~110–113 vs ~55 Mbps), and ~3× on short bursts. Hysteria2 over fastcp improves from ~53–57 Mbps to **~85–94 Mbps**.
-- **Server RSS ≈ 2.2–2.5 MB**, macOS client RSS ≈ 1.0–1.8 MB.
-- **CPU:** at 150 Mbps download the server uses ≈0–4% of one core and the client ≈48–50%; at 60 Mbps upload the server uses 3–6% and the client 10–12%.
-- **Path shaping:** the tested ISP/path allows a short ~150–200 Mbps burst on a fake-TCP flow, then limits sustained throughput to ~110–113 Mbps at the 1400 B payload size (~10k packets/s class). A TLS-record-looking payload did **not** raise this cap (112 vs 110 Mbps), so payload obfuscation alone does not bypass it; real-TCP direct Snell (337–340 Mbps) and real-UDP direct Hysteria2 (~460 Mbps) are not subject to the same fake-TCP shaping.
-- **Packet-size cliff:** outer IPv4 packets of 1484 B (payload 1408) sustained ~113 Mbps, while 1492 B (payload 1416) and 1500 B (payload 1424) collapsed to ~62 Mbps. `fastcp` therefore caps UDP payloads at **1400 B** (outer 1476 B) for a safe margin under common PPPoE/1492 B path MTUs.
-
-> The 337–340 Mbps figure is Snell over a normal TCP connection **without** `udp2raw`; it is only a baseline showing the line capacity. `fastcp` runs inside the fake-TCP transport and is compared with the fake-TCP rows.
+- [Troubleshooting](#troubleshooting)
+- [Building from Source](#building-from-source)
+- [License and Third-Party Notices](#license-and-third-party-notices)
 
 ---
 
 ## Features
 
-- **Fake TCP transport** — IPv4 + TCP packet with realistic headers, TCP timestamps, sequence/ACK numbers, and a SYN/SYN-ACK/ACK handshake.
-- **ICMP transport (opt-in, v0.3.0)** — IPv4 Echo Request (type 8) client→server / Echo Reply (type 0) server→client with a 2-way BLAKE3-keyed handshake, AES-256-GCM data, replay protection, NAT-safe echo id/seq handling, and no ACK packets. The server can run `--mode tcp`, `--mode icmp`, or `--mode both` (fake-TCP on `--port` plus ICMP simultaneously in one process); each client process selects `--mode tcp` or `--mode icmp`.
-- **Modern cryptography** — **AES-256-GCM** per datagram using the `aes-gcm` crate (hardware AES-NI on x86_64; ARMv8 PMULL/AES enabled by `.cargo/config.toml` on aarch64), payload counters, AAD `fastcp-v1-data`.
-- **Zero-RTT authentication handshake** — the SYN/SYN-ACK initial sequence numbers are keyed **BLAKE3** values derived from the pre-shared key and handshake timestamps, so invalid peers fail the handshake without an extra round trip.
+### Transports
+
+- **Fake-TCP transport (default)** — IPv4/TCP packets with realistic headers, TCP timestamps, sequence/ACK numbers, and a SYN/SYN-ACK/ACK handshake.
+- **ICMP transport (opt-in)** — IPv4 Echo Request (type 8) from client to server and Echo Reply (type 0) from server to client. ICMP has no L4 ports; sessions are identified by a random 64-bit `session_id`, and echo `id`/`seq` are echoed per session so NAT/conntrack routing works.
+- **Dual-mode server** — one `fastcp server --mode both` process serves fake-TCP on `--port` and ICMP simultaneously, with separate session tables in one event loop.
+- **Client modes** — `--mode tcp` or `--mode icmp`; one client process uses one transport. TCP remains the default, so existing TCP configurations keep working unchanged.
+
+### Security and protocol
+
+- **AES-256-GCM** per datagram with hardware acceleration (AES-NI on x86_64, ARMv8 AES/PMULL on aarch64).
+- **BLAKE3-keyed authentication**:
+  - Fake-TCP: zero-RTT keyed SYN/SYN-ACK validation (no extra handshake round trip).
+  - ICMP: 2-way keyed challenge/response (`SYN` / `SYN-ACK`) with domain-separated handshake labels.
 - **Replay protection** — 1024-packet sliding anti-replay window per direction.
-- **Batched, low-overhead I/O** — Linux `recvmmsg`/`sendmmsg` with AF_PACKET; macOS `/dev/bpf` multi-record reads; in-place encrypt/decrypt directly in RX/TX buffers (no per-packet copies or buffer zero-fills); ~2 MB memory footprint.
-- **NAT-friendly** — handshake material excludes IP addresses; multiple clients per server; each session gets its own UDP socket to the target.
-- **Keepalive & recovery** — keepalives every 2 s, client re-handshake after 45 s of silence, 60 s server session expiry. Since **v0.2.3** keepalives are **encrypted zero-length data packets** (76 B) instead of bare ACK-only packets, because some Windows firewall/WFP paths drop payload-less TCP ACKs (which caused idle Windows clients to hit the 45 s timeout).
-- **Middlebox/DPI-tolerant framing** — data packets use `ACK` only (no `PSH`) and TCP window `64240`; cumulative ACKs are sent for received data. This avoids a flow stall that occurs with `PSH` + small window.
-- **Client config file** — `fastcp.conf` next to the executable is loaded automatically in client mode; CLI flags override it.
-- **Systemd-ready** — the server keeps the kernel from sending TCP RSTs (fake-TCP) or ICMP echo replies (ICMP mode) via iptables DROP rules.
+- **Encrypted keepalives** — zero-length encrypted data packets every 2 seconds, resistant to middleboxes that drop empty ACK-only packets.
+- **Port-independent fake-TCP handshake** — handshake material excludes IP addresses and ports, so NAT and upstream source-port rewriting do not break sessions.
+- **NAT-safe ICMP sessions** — handshake keys exclude IP, ICMP id/seq, and ports; the server echoes the latest authenticated id/seq for each session.
+- **UDP semantics preserved** — no hidden retransmission; reliability and congestion control remain the job of the tunneled protocol.
+
+### Performance and efficiency
+
+- **Batched I/O** — Linux `recvmmsg`/`sendmmsg`, macOS `/dev/bpf` multi-record reads, Windows batched WinDivert `RecvEx`/`SendEx`.
+- **In-place cryptography** — encrypt/decrypt directly in RX/TX buffers without per-packet copies or zero-fills.
+- **Compact wire format** — 76 B overhead for fake-TCP; ICMP packets are smaller still (max 1464 B outer for a 1400 B UDP payload).
+- **Small memory footprint** — about 2.2–2.5 MB RSS on the Linux server and 1.0–1.8 MB on the macOS client in benchmark conditions.
+- **MTU-safe payload cap** — 1400 B max inner UDP payload keeps outer packets below common PPPoE/1492 B path-MTU cliffs.
+
+### Operations
+
+- **Client config file** — `fastcp.conf` next to the executable is loaded automatically; CLI flags override it.
+- **Systemd-ready server** — the unit can install the required kernel-suppression rules in `ExecStartPre`.
+- **Cross-platform** — Linux, macOS, and Windows; the Windows executable embeds WinDivert 2.2.2 (no Npcap, no installer, no VC++ redistributable).
+- **Built-in statistics** — `--stats` prints throughput, packet counts, and active TCP/ICMP session counts every 2 seconds.
 
 ---
 
 ## Platform Support
 
-| Platform | Role | Raw I/O backend | Status |
+| Platform | Roles | Raw I/O backend | Status |
 |---|---|---|---|
-| **Linux x86_64** | Server + Client (TCP + ICMP) | `AF_PACKET` (`SOCK_DGRAM`) RX, `IPPROTO_RAW` + `IP_HDRINCL` TX | Tested (benchmarked; ICMP tested in Linux container) |
-| **macOS arm64** | Client + Server (TCP + ICMP) | `/dev/bpf*` RX (TCP and/or ICMP filter), `IPPROTO_TCP` / `IPPROTO_ICMP` raw TX | Tested (TCP benchmarked; ICMP client tested live against Linux server) |
-| **Windows x86_64** | Client + Server (TCP + ICMP) | Embedded **WinDivert 2.2.2** (WFP driver + DLL, auto-extracted) + `GetAdaptersInfo`; built with **MSVC** (`x86_64-pc-windows-msvc`, static CRT) | Cross-compiled; runtime testing on Windows is welcome |
+| **Linux x86_64** | Server + client, TCP + ICMP | `AF_PACKET` (`SOCK_DGRAM`) RX; `IPPROTO_RAW` + `IP_HDRINCL` TX | Tested and benchmarked; ICMP tested in Linux container and live server |
+| **macOS arm64** | Server + client, TCP + ICMP | `/dev/bpf*` RX with kernel BPF filter; `IPPROTO_TCP` / `IPPROTO_ICMP` raw TX | Tested; TCP benchmarked; ICMP client tested live against Linux server |
+| **Windows x86_64** | Server + client, TCP + ICMP | Embedded **WinDivert 2.2.2** + `GetAdaptersInfo`; MSVC static CRT | Cross-compiled and compile-checked; runtime testing on physical Windows hardware is welcome |
 
-**Windows requirements:** nothing to install — the exe is built with **MSVC (`x86_64-pc-windows-msvc`) and a static CRT** (no VC++ redistributable, no `VCRUNTIME140.dll`/UCRT DLLs), and `WinDivert.dll` and `WinDivert64.sys` (signed, unmodified official 2.2.2 binaries) are embedded in `fastcp.exe`, extracted on first run to `%LOCALAPPDATA%\fastcp\windivert-2.2.2\`, and the driver is installed/loaded on demand by `WinDivertOpen()`. Run `fastcp.exe` **as Administrator** — the executable carries a `requireAdministrator` UAC manifest, so simply double-clicking it (or right-click → *Run as administrator*) prompts for elevation; no need to open an Administrator terminal first. No Npcap/WinPcap, SDK, or installer is needed. See [Client on Windows](#client-on-windows) and [Third-Party Notices](#third-party-notices).
+### Privileges and platform requirements
+
+- **Linux**: root (or equivalent raw-socket capabilities). Server needs iptables/nftables rules to suppress kernel TCP RSTs and, for ICMP, kernel echo replies.
+- **macOS**: run with `sudo` (`/dev/bpf*` and raw sockets).
+- **Windows**: run as Administrator. The executable includes a `requireAdministrator` manifest, so launching it prompts for UAC elevation automatically. `WinDivert.dll` and `WinDivert64.sys` are embedded in the executable and extracted on first run to `%LOCALAPPDATA%\fastcp\windivert-2.2.2\`; no Npcap, SDK, or installer is required.
+
+---
+
+## Quick Start
+
+### 1. Download
+
+Release artifacts for **v0.3.0**:
+
+| Platform | Asset |
+|---|---|
+| Linux x86_64 | `fastcp-v0.3.0-linux-x86_64` or `.tar.gz` |
+| macOS arm64 | `fastcp-v0.3.0-macos-arm64` or `.tar.gz` |
+| Windows x86_64 | `fastcp-v0.3.0-windows-x86_64.exe` or `.zip` |
+
+### 2. Start the server (Linux)
+
+```bash
+# Suppress kernel RSTs for fake-TCP and kernel echo replies for ICMP.
+iptables -C INPUT -p tcp --dport 8080 -j DROP 2>/dev/null || \
+  iptables -I INPUT -p tcp --dport 8080 -j DROP
+iptables -C INPUT -p icmp --icmp-type echo-request -j DROP 2>/dev/null || \
+  iptables -I INPUT -p icmp --icmp-type echo-request -j DROP
+
+# Serve both fake-TCP (port 8080) and ICMP in one process.
+sudo fastcp server \
+  --mode both \
+  --dev eth0 \
+  --key 'YOUR_LONG_RANDOM_SECRET' \
+  --port 8080 \
+  --target 127.0.0.1:8443
+```
+
+Open **TCP 8080** and allow **ICMP Echo Request** in your VPS/provider firewall.
+
+### 3. Connect the client
+
+Create `fastcp.conf` next to the executable (one client process uses one transport):
+
+**ICMP client**
+```ini
+key = YOUR_LONG_RANDOM_SECRET
+mode = icmp
+remote = 203.0.113.10
+local = 127.0.0.1:18444
+stats = true
+```
+
+**Fake-TCP client**
+```ini
+key = YOUR_LONG_RANDOM_SECRET
+mode = tcp
+remote = 203.0.113.10:8080
+local = 127.0.0.1:18444
+stats = true
+```
+
+Run the client:
+
+```bash
+# Linux/macOS
+sudo fastcp client
+
+# Windows: double-click fastcp.exe (UAC prompt) with fastcp.conf beside it,
+# or run from an Administrator terminal:
+fastcp.exe client
+```
+
+The client listens on `--local` (default `127.0.0.1:18444`) and forwards decrypted traffic to the server's `--target`. Detailed instructions are in [Server Setup](#server-setup) and [Client Setup](#client-setup).
 
 ---
 
@@ -96,115 +163,99 @@ It was written to remove the CPU and packet-rate bottlenecks of `udp2raw` while 
    UDP application / VPN client
                │  UDP 127.0.0.1:18444
                ▼
-        ┌─────────────┐   fake TCP (IPv4) over port 8080   ┌─────────────┐
-        │ fastcp      │ ══════════════════════════════════► │ fastcp      │
-        │ client      │ ◄══════════════════════════════════ │ server      │
-        └─────────────┘                                     └─────────────┘
+        ┌─────────────┐   fake-TCP (TCP 8080) or ICMP    ┌─────────────┐
+        │ fastcp      │ ═══════════════════════════════► │ fastcp      │
+        │ client      │ ◄═══════════════════════════════ │ server      │
+        └─────────────┘   one transport per client       └─────────────┘
                                                                   │ UDP
                                                                   ▼ 127.0.0.1:8443
                                                            UDP service / VPN server
 ```
 
-The client accepts UDP datagrams on `--local` (default `127.0.0.1:18444`), encrypts each datagram, and sends it to the server's fake-TCP port (default `8080`) as an IPv4/TCP packet. The server validates/decrypts it and forwards the original UDP payload to `--target` (default `127.0.0.1:8443`). Replies from the target are encrypted and sent back inside fake TCP packets to the client, which forwards them to the last local UDP peer.
+The client encrypts each UDP datagram and sends it inside a fake-TCP or ICMP packet. The server authenticates/decrypts it and forwards the original payload to `--target`. Replies take the reverse path and are delivered to the last local UDP peer.
 
-Multiple clients are supported simultaneously. In fake-TCP mode the server identifies sessions by `(client IPv4, client fake-TCP source port)`. In ICMP mode each client process uses a random 64-bit `session_id` in the fastcp header; the server keys sessions by `(client IPv4, session_id)` and echoes the latest observed ICMP `id`/`seq` on replies so NAT/conntrack maps them back. `--mode both` keeps separate TCP and ICMP session tables in one event loop, each session still owning its own UDP socket to `--target`.
+Multiple clients are supported simultaneously:
+- Fake-TCP sessions are keyed by `(client IPv4, client fake-TCP source port)`.
+- ICMP sessions are keyed by `(client IPv4, session_id)`.
+- Every session owns its own UDP socket to `--target`.
+
+### Server modes
+
+| Server mode | Fake-TCP on `--port` | ICMP | Typical use |
+|---|---|---|---|
+| `tcp` (default) | Yes | No | Existing fake-TCP deployments |
+| `icmp` | No | Yes | ICMP-only fallback or provider that rate-limits TCP tunnels |
+| `both` | Yes | Yes | One process serving both transports simultaneously |
+
+On the server, `--port` applies only to fake-TCP. ICMP has no ports; `--port` is ignored in `icmp` mode and a note is printed if it was explicitly passed.
+
+On the client, `--mode tcp` and `--mode icmp` are mutually exclusive; `--mode both` is rejected on the client. For `--mode icmp`, `--remote` accepts an IPv4 address or `IPV4:PORT` (the port is ignored with a note).
 
 ### Wire format
+
+**Fake-TCP (data packet)**
 
 | Field | Size | Notes |
 |---|---:|---|
 | IPv4 header | 20 B | protocol 6 (TCP), incremental IP ID |
-| TCP header | 32 B | Timestamps option (`NOP,NOP,TS`); **44 B** on SYN with MSS / SACK-permitted / window-scale options |
+| TCP header | 32 B | Timestamps option; 44 B on SYN |
 | Counter | 8 B | big-endian per-direction packet counter |
-| Ciphertext + tag | N B + 16 B | AES-256-GCM ciphertext and authentication tag (AAD `fastcp-v1-data`), nonce = `0x00000000 || counter_be64` |
-| **Max UDP payload** | **1400 B** | total IPv4 packet = 20 + 32 + 8 + 1400 + 16 = 1476 B (safe under 1492 B path MTU) |
+| Ciphertext + tag | N B + 16 B | AES-256-GCM; nonce = `0x00000000 \|\| counter_be64`; AAD `fastcp-v1-data` |
+| **Maximum UDP payload** | **1400 B** | total outer packet = 20 + 32 + 8 + 1400 + 16 = **1476 B** |
 
-Overhead is **76 bytes per packet** on the wire (IPv4 + TCP + counter + tag) for data packets up to 1400 B. Inner UDP datagrams larger than 1400 B are dropped (matching QUIC/Hysteria2 path-MTU discovery so the inner protocol converges to a safe packet size).
-
-**ICMP mode** uses IPv4 protocol 1 with no L4 ports:
+**ICMP**
 
 | Field | Size | Notes |
 |---|---:|---|
 | IPv4 header | 20 B | protocol 1 (ICMP), incremental IP ID |
-| ICMP Echo header | 8 B | type 8 request (client→server) / type 0 reply (server→client), id/seq echoed by server, checksum computed on TX |
-| fastcp ICMP header | 12 B | magic `0xC3`, flags/type, 2 reserved bytes (future logical port, zero), `session_id` (8 B) |
-| Counter | 8 B | big-endian per-direction packet counter |
-| Ciphertext + tag | N B + 16 B | AES-256-GCM ciphertext + tag (same AAD/counter nonce as TCP) |
-| **Max UDP payload** | **1400 B** | total IPv4 packet = 20 + 8 + 12 + 8 + 1400 + 16 = **1464 B** (even smaller than fake-TCP's 1476 B) |
+| ICMP Echo header | 8 B | type 8 (request) / type 0 (reply), id, seq, checksum |
+| fastcp ICMP header | 12 B | magic `0xC3`, flags/type, 2 reserved bytes (future logical port, zero), `session_id` |
+| Counter | 8 B | big-endian per-direction counter |
+| Ciphertext + tag | N B + 16 B | same AES-256-GCM construction as fake-TCP |
+| **Maximum UDP payload** | **1400 B** | total outer packet = 20 + 8 + 12 + 8 + 1400 + 16 = **1464 B** |
 
-Handshake packets are 52 B (20 IP + 8 ICMP + 12 fastcp header + 12 handshake body), data/keepalive packets start at 64 B (encrypted zero-length keepalive). There are no ICMP ACK-only packets; data packets are sent as echo requests and reply echo requests carry the encrypted response.
+ICMP handshake packets are 52 B; ICMP data/keepalive packets start at 64 B (encrypted zero-length keepalive). Inner UDP datagrams larger than 1400 B are dropped, matching the inner protocol's PMTU behavior.
 
-### Handshake
+### Handshakes
 
-```
-client                                   server
-  │──── SYN  (seq = ISN_c, ts_c) ──────────►│  verify ISN_c = BLAKE3_keyed(psk, "syn"   || ts_c, 0,      cport, sport)
-  │◄─── SYN-ACK (seq = ISN_s, ts_s, ack) ──│  ISN_s = BLAKE3_keyed(psk, "synack" || ts_c, ts_s, cport, sport)
-  │──── ACK  (seq = ISN_c + 1, ack = ISN_s + 1) ─►│  session established
-```
-
-- `psk = BLAKE3(secret)`.
-- Handshake material includes both timestamps only (v2, since 0.1.2), **not IP addresses or ports** — so NAT works and NAT/CPE source-port rewriting no longer breaks ISNs or key derivation. The server still accepts legacy v0.1.x handshakes that bind ports.
-- Session keys `c2s` and `s2c` are derived with keyed BLAKE3 from the same transcript (`"keys"` label).
-- The client retransmits SYN every 300 ms (up to 20 attempts) and re-handshakes after 45 s without inbound traffic.
-
-**ICMP handshake** is a 2-way authenticated exchange:
+**Fake-TCP (zero-RTT authentication)**
 
 ```
 client                                         server
-  │── Echo req type 8: flags=SYN, ts_c, token_c ──►│  token_c = keyed BLAKE3(psk, "fastcp-icmp-syn", ts_c, session_id)
-  │◄─ Echo rep type 0: flags=SYN|ACK, ts_c,       │  verify token_c; pick ts_s; token_s = keyed BLAKE3(psk,
-  │                    ts_s, token_s ──────────────│     "fastcp-icmp-synack", ts_c, ts_s, session_id)
-  │  verify token_s; derive c2s/s2c from (psk, ts_c, ts_s, session_id)   │
-  │── Echo req type 8: flags=ACK, encrypted data ─►│  session active after first valid decrypt
+  │── SYN (seq = ISN_c, ts_c) ─────────────────►│ verify ISN_c = BLAKE3_keyed(psk, "syn" ...)
+  │◄─ SYN-ACK (seq = ISN_s, ts_s, ack) ─────────│ ISN_s = BLAKE3_keyed(psk, "synack" ...)
+  │── ACK ─────────────────────────────────────►│ session established
 ```
 
-The ICMP handshake keys are domain-separated from the TCP scheme (`fastcp-icmp-v1` labels). The client chooses random `session_id` and `ts_c`, retries every 300 ms, and re-handshakes after 45 s of silence (preserving its fixed echo id/seq). The server replaces a session with the same `(client_ip, session_id)` on a fresh handshake and expires idle sessions after 60 s; encrypted zero-length keepalives are sent every 2 s in both directions to keep NAT mappings and detect dead links.
+- `psk = BLAKE3(secret)`.
+- Handshake v2 excludes IP addresses and ports; the server retains compatibility with legacy v0.1.x port-bound handshakes.
+- Session keys `c2s`/`s2c` are derived with keyed BLAKE3 from the same transcript.
+- The client retries SYN every 300 ms (up to 20 attempts) and re-handshakes after 45 seconds without inbound traffic.
 
-### Data path and TCP behaviour
+**ICMP (2-way keyed handshake)**
 
-- Data packets are sent with `ACK` only (no `PSH`) and window `64240`, seq advancing by TCP payload length, ACK equal to the next expected sequence number.
-- After each received batch containing data, the client sends a cumulative ACK-only packet. Idle keepalives (2 s) are encrypted zero-length data packets (since v0.2.3); both peers silently ignore the empty plaintext without forwarding it to the target. Sequence numbers and ACK numbers advance normally so stateful middleboxes see a plausible TCP stream.
-- **Kernel RST suppression is mandatory.** Because no userspace TCP socket owns the fake port, the OS kernel would answer incoming SYN/data packets with RST. Add an iptables rule:
-  ```bash
-  iptables -I INPUT -p tcp --dport 8080 -j DROP
-  ```
-  Raw packet capture happens before netfilter, so fastcp still receives the packets while the kernel silently drops them. On a Linux client, also block the fake source port:
-  ```bash
-  iptables -I INPUT -p tcp --sport 8080 -j DROP
-  ```
-- `fastcp` preserves **UDP semantics**: it does not retransmit lost datagrams; any reliability or congestion control is provided by the protocol you tunnel (or not at all for raw UDP).
-
-**ICMP behaviour and kernel echo suppression:** ICMP has no ports; the server's `--port` only applies to fake-TCP. On Linux, raw `AF_PACKET` capture sees inbound echo requests before netfilter, so add a DROP rule for kernel echo requests; this stops the kernel from replying itself while the raw socket still receives the packets:
-
-```bash
-iptables -I INPUT -p icmp --icmp-type echo-request -j DROP
+```
+client                                         server
+  │── Echo request: SYN, ts_c, token_c ────────►│ verify token_c = BLAKE3_keyed(psk, "fastcp-icmp-syn", ts_c, session_id)
+  │◄─ Echo reply: SYN|ACK, ts_c, ts_s, token_s ─│ choose ts_s; token_s = BLAKE3_keyed(psk, "fastcp-icmp-synack",
+  │                                              │   ts_c, ts_s, session_id)
+  │ verify token_s; derive c2s/s2c               │
+  │── Echo request: ACK + encrypted data ──────►│ session active after first valid decrypt
 ```
 
-On Windows, WinDivert captures and drops matching inbound ICMP echo requests before the Windows ICMP stack sees them (the client RX filter is narrowed by the expected echo `id`/`seq` body). macOS uses a BPF filter for ICMP type 8 (server) or type 0 + expected body (client). ICMP packets carry no TCP-like ACKs; encrypted data and zero-length keepalives are both echo requests/replies.
+ICMP uses domain-separated labels (`fastcp-icmp-v1` / `fastcp-icmp-*`) so its handshake keys are independent of the fake-TCP scheme. The client chooses a random 64-bit `session_id`, `ts_c`, and a fixed random non-zero echo `id`/`seq`. The server replies to the latest observed `id`/`seq` for that session, so NAT/conntrack rewrite behavior is preserved. Idle sessions expire after 60 seconds on the server; clients re-handshake after 45 seconds of silence.
+
+### Data path and keepalives
+
+- **Fake-TCP**: data packets use `ACK` only (no `PSH`) with window `64240`; sequence numbers advance by payload length and ACK numbers track the next expected sequence. After a batch containing data, the client sends a cumulative ACK-only packet. Idle keepalives are encrypted zero-length data packets every 2 seconds.
+- **ICMP**: there are no ACK packets. Echo requests carry encrypted data or encrypted zero-length keepalives every 2 seconds; echo replies carry the reverse direction. Sequence/id fields are not used for transport ordering; counters and the replay window protect the session.
+- **Latency**: both transports use an event-driven main loop. The server handles all sessions in one process; the Windows client uses `WaitForMultipleObjects` on the WinDivert RX event plus local UDP socket events rather than polling timeouts.
 
 ### Platform backends
 
-- **Linux** — RX: `AF_PACKET` `SOCK_DGRAM` bound to the interface, reading batches with `recvmmsg` (1 MiB socket buffer requested via `SO_RCVBUFFORCE` when `CAP_NET_ADMIN` permits, falling back to `SO_RCVBUF`; UDP sockets use the same helper). TX: `AF_INET` `SOCK_RAW` + `IPPROTO_RAW` + `IP_HDRINCL`, sending batches with `sendmmsg`.
-- **macOS** — RX: `/dev/bpf*` in immediate mode with a kernel BPF filter for TCP ports and/or ICMP type 8 / type 0+body, multiple records per `read()`, handling macOS's 18-byte BPF record header (512 KiB BPF buffer). Data packets are decrypted in place in the receive buffer and encrypted in place in the transmit batch; `.cargo/config.toml` enables ARMv8 AES/PMULL for aarch64 builds. TX: `IPPROTO_TCP` and/or `IPPROTO_ICMP` raw sockets (opened only for the enabled mode(s)) with the kernel prepending the IPv4 header; batched packets are routed to the socket matching their IPv4 protocol byte.
-- **Windows** — **embedded WinDivert 2.2.2**: `WinDivert.dll` and `WinDivert64.sys` are compiled into the executable with `include_bytes!` and extracted to `%LOCALAPPDATA%\fastcp\windivert-2.2.2\`; `WinDivertOpen()` loads the signed WFP driver on demand (Administrator required) and locates the `.sys` next to the DLL. RX runs in a background thread using batched `WinDivertRecvEx` (up to 64 packets per call) into a bounded queue (1024 packets / 1 MiB) backed by a reusable buffer pool and signals an event on each batch; the main loop waits on that event together with per-UDP-socket WSA events via `WaitForMultipleObjects`, so both tunnel RX and local UDP wake it immediately (no timer-tick polling delay; >63 concurrent sessions fall back to short polling). Inbound matching TCP packets and ICMP echo requests are dropped by WinDivert, so the Windows stack never sees them and no firewall rule is needed. TX uses batched `WinDivertSendEx` (up to 255 packets per call) with `WINDIVERT_ADDRESS.Outbound = 1`; WinDivert filters are OR-combined for `--mode both` and client ICMP filters match the fixed echo `Body` (`id<<16|seq`). Local IPv4 comes from `GetAdaptersInfo` (`iphlpapi.dll`, loaded dynamically); local UDP sockets get 1 MiB `SO_RCVBUF`/`SO_SNDBUF` via `setsockopt` (WS2_32); tunnel packets are encrypted/decrypted in place. No import library is needed at build time.
-
----
-
-## Quick Start
-
-1. Download a binary for your platform from the [Releases](https://github.com/tje3d/fastcp/releases) page:
-
-   | Platform | Release asset |
-   |---|---|
-   | Linux x86_64 | `fastcp-v0.3.0-linux-x86_64.tar.gz` (or raw binary) |
-   | macOS arm64 | `fastcp-v0.3.0-macos-arm64.tar.gz` (or raw binary) |
-   | Windows x86_64 | `fastcp-v0.3.0-windows-x86_64.zip` (contains `fastcp.exe`, `fastcp.conf.example`, WinDivert license/notice) |
-
-2. On the **server** (Linux VPS, root), run fastcp pointing at your local UDP service (for example Hysteria2 on `127.0.0.1:8443`).
-3. On the **client**, put `fastcp.conf` next to the executable with the same secret and the server address, then run `fastcp client`.
-
-See [Server Setup](#server-setup) and [Client Setup](#client-setup) for complete instructions.
+- **Linux** — RX: `AF_PACKET` `SOCK_DGRAM` bound to the interface, batched with `recvmmsg` (1 MiB socket buffer requested via `SO_RCVBUFFORCE`, falling back to `SO_RCVBUF`). TX: `AF_INET` `SOCK_RAW` + `IPPROTO_RAW` + `IP_HDRINCL`, batched with `sendmmsg`. Raw capture happens before netfilter, so kernel-suppression DROP rules do not block fastcp.
+- **macOS** — RX: `/dev/bpf*` in immediate mode with a kernel BPF filter for the enabled transport(s): TCP destination/source port and/or ICMP type 8 (server) or type 0 + expected echo body (client). Multiple records per `read()` are supported with the 18-byte BPF record header. TX: `IPPROTO_TCP` and/or `IPPROTO_ICMP` raw sockets (opened only for enabled modes); the kernel prepends the IPv4 header. ARMv8 AES/PMULL is enabled via `.cargo/config.toml`.
+- **Windows** — **embedded WinDivert 2.2.2**: the DLL and signed driver are compiled into the exe, extracted to `%LOCALAPPDATA%\fastcp\windivert-2.2.2\`, and loaded on demand by `WinDivertOpen()` (Administrator required). RX runs in a background thread using batched `WinDivertRecvEx` into a bounded queue backed by a reusable buffer pool; matching inbound TCP packets and ICMP echo requests are dropped by WinDivert before the Windows stack sees them. TX uses batched `WinDivertSendEx` with `Outbound = 1`. Filters for `--mode both` are OR-combined, and client ICMP filters match the fixed echo `Body` (`id<<16 | seq`). No Npcap or import library is required.
 
 ---
 
@@ -212,36 +263,38 @@ See [Server Setup](#server-setup) and [Client Setup](#client-setup) for complete
 
 ### Requirements
 
-- Linux x86_64 (root privileges; raw sockets required).
-- `iptables` available (or equivalent nftables rules).
-- For `--mode tcp` or `--mode both`: a VPS firewall / security group that allows **TCP 8080** (or your chosen port) inbound. Even though fastcp does not `listen()` on a TCP socket, the packets must reach the network interface before the raw socket can capture them.
-- For `--mode icmp` or `--mode both`: the provider must allow inbound **ICMP Echo Request** (type 8). ICMP has no ports; one ICMP endpoint per server process (no `--port` needed).
+- Linux x86_64 with root privileges (raw sockets).
+- `iptables` (or equivalent nftables rules).
+- Provider/cloud firewall:
+  - Allow **TCP 8080** (or your chosen `--port`) for fake-TCP.
+  - Allow **ICMP Echo Request** (type 8) for ICMP mode.
+- One UDP target (`--target`) such as a local Hysteria2 listener.
 
-### 1. Install the binary
+### Kernel-suppression rules
 
-```bash
-sudo install -m 0755 fastcp /usr/local/bin/fastcp
-```
-
-### 2. Allow the transport through the network firewall and suppress kernel replies
-
-For fake-TCP, open **TCP 8080** in your cloud/provider firewall and add the local iptables rule that stops the kernel from sending RSTs. For ICMP, allow ICMP echo requests at the provider and drop inbound echo requests so the kernel does not reply itself (raw packet capture still sees them):
+Because no userspace TCP/ICMP socket owns these flows, the kernel would answer with TCP RSTs or its own ICMP echo replies. Raw capture still sees the packets if you install DROP rules:
 
 ```bash
+# Fake-TCP: suppress kernel RSTs on the server port.
 iptables -C INPUT -p tcp --dport 8080 -j DROP 2>/dev/null || \
   iptables -I INPUT -p tcp --dport 8080 -j DROP
+
+# ICMP: suppress kernel echo replies on the server.
 iptables -C INPUT -p icmp --icmp-type echo-request -j DROP 2>/dev/null || \
   iptables -I INPUT -p icmp --icmp-type echo-request -j DROP
 ```
 
-> Keep these rules in place at boot. The systemd unit below adds them automatically in `ExecStartPre`. Use only the rules for the mode(s) you enable; the ICMP rule is mandatory for `--mode icmp`/`--mode both`.
-
-### 3. Run the server manually
-
-For both fake-TCP and ICMP in one process (recommended when migrating from `udp2raw` ICMP + fastcp TCP):
+Install only the rules for the transport(s) you enable. For `--mode both`, install both. On a Linux **client**, also block the fake source port:
 
 ```bash
-fastcp server \
+iptables -I INPUT -p tcp --sport 8080 -j DROP
+```
+
+### Run the server manually
+
+**Both transports (recommended for migration):**
+```bash
+sudo fastcp server \
   --mode both \
   --dev eth0 \
   --key 'YOUR_LONG_RANDOM_SECRET' \
@@ -249,17 +302,25 @@ fastcp server \
   --target 127.0.0.1:8443
 ```
 
-Expected output:
-
+**Fake-TCP only (v0.2.x-compatible behavior):**
+```bash
+sudo fastcp server --dev eth0 --key 'YOUR_LONG_RANDOM_SECRET' --port 8080 --target 127.0.0.1:8443
 ```
+
+**ICMP only:**
+```bash
+sudo fastcp server --mode icmp --dev eth0 --key 'YOUR_LONG_RANDOM_SECRET' --target 127.0.0.1:8443
+```
+
+Expected startup output for `--mode both`:
+
+```text
 [fastcp server] <server-ip> (dev eth0) fake-tcp port 8080 + icmp -> target 127.0.0.1:8443
 [fastcp server] NOTE: block kernel TCP RSTs for this port, e.g. iptables -I INPUT -p tcp --dport 8080 -j DROP
 [fastcp server] NOTE: block kernel ICMP echo replies, e.g. iptables -I INPUT -p icmp --icmp-type echo-request -j DROP
 ```
 
-Use `--mode tcp` (default) or `--mode icmp` alone if you only need one transport. The server runs in the foreground. Press `Ctrl+C` to stop it.
-
-### 4. Run the server as a systemd service (recommended)
+### Run as a systemd service (recommended)
 
 Create `/etc/systemd/system/fastcp.service`:
 
@@ -281,40 +342,41 @@ LimitNOFILE=1048576
 WantedBy=multi-user.target
 ```
 
-> Remove `hysteria.service` from `After=` if the UDP target is not Hysteria2. Replace `eth0`, the port, target, and secret as needed. If you only use one mode, set `--mode tcp` or `--mode icmp` and keep only that mode's `ExecStartPre` rule. The secret is visible to root in the unit file, which is normal for a system service; protect `/etc/systemd/system/fastcp.service` accordingly. If migrating from `udp2raw` ICMP, stop/disable the old `udp2raw` service before enabling `--mode both` so only one process owns ICMP handling.
+Notes:
+- Remove `hysteria.service` from `After=` if your UDP target is not Hysteria2.
+- For single-transport deployments, set `--mode tcp` or `--mode icmp` and keep only that mode's `ExecStartPre` rule.
+- If migrating from `udp2raw` ICMP, stop and disable the old service before enabling `--mode both`, so only one process owns ICMP handling. Remove stale `udp2raw` iptables/nft chains as well.
+- The secret is visible to root in the unit file (normal for a system service); protect the unit file accordingly.
 
-Enable and start:
-
-```bash
-systemctl daemon-reload
-systemctl enable --now fastcp.service
-systemctl status fastcp.service --no-pager
-journalctl -u fastcp.service -f
-```
-
-Verify:
+Enable and verify:
 
 ```bash
-# The process should be active and there should be no TCP listener on 8080 (raw fake-TCP)
+sudo cp fastcp /usr/local/bin/fastcp
+sudo chmod 0755 /usr/local/bin/fastcp
+sudo systemctl daemon-reload
+sudo systemctl enable --now fastcp.service
+sudo systemctl status fastcp.service --no-pager
+
 systemctl is-active fastcp
 ss -tlnp | grep ':8080 ' || echo "no TCP listener on 8080 (expected)"
 iptables -S INPUT | grep -E -- '--dport 8080|--icmp-type echo-request'
+journalctl -u fastcp.service -f
 ```
 
 ### Server CLI reference
 
-```
-fastcp server [--mode tcp|icmp|both] --dev IFACE --key SECRET [--port 8080] [--target 127.0.0.1:8443] [--stats]
+```text
+fastcp server [--mode tcp|icmp|both] [--dev auto|IFACE] --key SECRET [--port 8080] [--target 127.0.0.1:8443] [--stats]
 ```
 
 | Flag | Default | Description |
 |---|---|---|
 | `--mode MODE` | `tcp` | `tcp` = fake-TCP on `--port`; `icmp` = ICMP echo transport only (no port); `both` = fake-TCP on `--port` and ICMP simultaneously in one process. |
-| `--dev IFACE` | `auto` | Interface for raw RX/TX (`eth0`, `en5`), a local IPv4 address, or `auto` (Linux/macOS: interface routed to the server; server: default-route interface; Windows: first adapter with a default gateway). |
-| `--key SECRET`, `-k` | *required* | Pre-shared secret (use a long random value). |
-| `--port PORT` | `8080` | Fake-TCP destination port (TCP only; ignored in `icmp` mode). |
-| `--target IP:PORT` | `127.0.0.1:8443` | Local UDP target to forward decrypted payloads to. |
-| `--stats` | off | Print 2-second throughput statistics (including active TCP/ICMP session counts). |
+| `--dev IFACE` | `auto` | Interface (`eth0`, `en5`), a local IPv4 address, or `auto`. On Linux/macOS, `auto` uses the interface routed to the server (server: default-route interface). On Windows, `auto` picks the first IPv4 adapter with a default gateway. |
+| `--key SECRET`, `-k` | required | Pre-shared secret. Use a long random value (for example, `openssl rand -hex 24`). |
+| `--port PORT` | `8080` | Fake-TCP destination port. Ignored in `icmp` mode. |
+| `--target IP:PORT` | `127.0.0.1:8443` | Local UDP target for decrypted payloads. |
+| `--stats` | off | Print 2-second throughput and session statistics (includes TCP/ICMP session counts). |
 
 ---
 
@@ -322,164 +384,85 @@ fastcp server [--mode tcp|icmp|both] --dev IFACE --key SECRET [--port 8080] [--t
 
 ### Client CLI reference
 
-```
-fastcp client [--mode tcp|icmp] --dev IFACE --key SECRET --remote SERVER_IP[:PORT] [--local 127.0.0.1:18444] [--sport N] [--stats]
+```text
+fastcp client [--mode tcp|icmp] [--dev auto|IFACE] --key SECRET --remote ADDR [--local 127.0.0.1:18444] [--sport N] [--stats]
 ```
 
 | Flag | Default | Description |
 |---|---|---|
-| `--mode MODE` | `tcp` | `tcp` = fake-TCP transport; `icmp` = ICMP echo transport. One client process uses exactly one mode (`both` is rejected on the client). |
-| `--dev IFACE` | `auto` | Interface (Linux/macOS), local IPv4 address, or `auto` (default: interface routed to the server). On Windows: `auto`, an adapter description/name substring (e.g. `Wi-Fi`, `Realtek`), or a local IPv4 address. |
-| `--key SECRET`, `-k` | *required* (or `fastcp.conf`) | Must match the server key. |
-| `--remote ADDR` | *required* (or `fastcp.conf`) | Server address. For `tcp`: `IPV4:PORT`. For `icmp`: `IPV4` (or `IPV4:PORT`, port ignored with a note; ICMP has no ports). |
+| `--mode MODE` | `tcp` | `tcp` or `icmp`. `both` is rejected: one client process uses one transport. |
+| `--dev IFACE` | `auto` | Linux/macOS: `auto` (interface routed to the server), an interface name (`en5`/`eth0`), or a local IPv4 address. Windows: `auto`, an adapter name/description substring (`Wi-Fi`, `Realtek`), or a local IPv4 address. |
+| `--key SECRET`, `-k` | required (or config) | Must match the server key. |
+| `--remote ADDR` | required (or config) | Server address. For `tcp`: `IPV4:PORT`. For `icmp`: `IPV4` (or `IPV4:PORT`; the port is ignored with a note). |
 | `--local IP:PORT` | `127.0.0.1:18444` | Local UDP address fastcp listens on for applications. |
-| `--sport N` | random | Fixed fake-TCP source port (`20000–60000` if omitted; ignored in `icmp` mode). |
+| `--sport N` | random | Fixed fake-TCP source port (`20000–60000` if omitted); ignored in ICMP mode. |
 | `--stats` | off | Print 2-second throughput statistics. |
 
-`FASTCP_DEBUG=1` enables verbose packet debug output on the client.
+`FASTCP_DEBUG=1` enables verbose client packet debug output.
 
-### Client Configuration File
+### Client configuration file
 
-In **client mode only**, if a file named **`fastcp.conf`** exists in the same folder as the `fastcp` / `fastcp.exe` executable, it is loaded automatically before command-line flags. **CLI flags override values from the file.** With a complete `fastcp.conf`, the client needs no arguments at all:
+In client mode, `fastcp.conf` next to the `fastcp` / `fastcp.exe` executable is loaded automatically before command-line flags. CLI flags override file values. With a complete config, `fastcp client` needs no arguments.
 
-```bash
-fastcp client
-```
-
-Example `fastcp.conf` (also shipped as `fastcp.conf.example`):
+Example TCP config:
 
 ```ini
 # Place next to fastcp / fastcp.exe
 key = change-me-to-a-strong-secret
-mode = tcp              # tcp (default) or icmp; server must run matching --mode (or --mode both)
+mode = tcp
 remote = 203.0.113.10:8080
-# For ICMP mode: mode = icmp and remote = 203.0.113.10 (IPv4:port is accepted, port ignored)
 dev = auto              # Linux/macOS: auto / interface / local IPv4; Windows: auto / adapter substring / local IPv4
 local = 127.0.0.1:18444
 sport = 24680           # fake-TCP source port (ignored in icmp mode)
 stats = true
 ```
 
-- Syntax: `name = value` per line (a single `:` is also accepted); `#` and `;` start comments; blank lines are ignored; values may be wrapped in single or double quotes; a UTF-8 BOM is tolerated.
-- Supported keys and aliases:
+Example ICMP config:
 
-  | Key | Aliases | Value |
-  |---|---|---|
-  | `key` | `psk`, `secret` | Pre-shared secret (same as server `--key`). |
-  | `mode` | `transport`, `proto` | `tcp` (default) or `icmp`; `both` is not supported on clients. |
-  | `dev` | `device`, `iface` | Optional, default `auto`. Linux/macOS: `auto` (interface routed to the server), interface name (`en5`/`eth0`), or local IPv4 address. Windows: `auto`, adapter description/name substring, or a local IPv4 address. |
-  | `remote` | `server` | Server address: `IPV4:PORT` for `tcp`, or `IPV4` (also `IPV4:PORT`, port ignored) for `icmp`. |
-  | `local` | `listen` | Local UDP listen address, default `127.0.0.1:18444`. |
-  | `sport` | — | Optional fixed fake-TCP source port. |
-  | `stats` | — | `1/true/yes/on` or `0/false/no/off`. |
-
-- Unknown keys or invalid values print an error with the line number and exit with status 2. If the file is absent, the client behaves exactly as before and requires the corresponding CLI flags.
-
-### Client on Windows
-
-> **Windows backend (v0.2.0+):** embedded WinDivert 2.2.2 — **no Npcap/WinPcap or separate installer is required**. Since v0.2.1 the exe embeds a `requireAdministrator` manifest (UAC prompt on launch) and, when double-clicked with `fastcp.conf` beside it, starts directly in client mode. The signed `WinDivert.dll` and `WinDivert64.sys` are built into `fastcp.exe` and extracted on first run to `%LOCALAPPDATA%\fastcp\windivert-2.2.2\` (with the LGPL license file). `WinDivertOpen()` installs/loads the driver automatically. **Administrator is required**; until v0.2.0 Windows support used Npcap, which is no longer used.
-
-1. Download `fastcp-v0.3.0-windows-x86_64.zip` from [Releases](https://github.com/tje3d/fastcp/releases/latest) and extract it. You get:
-   - `fastcp.exe` (embedded WinDivert 2.2.2, x64)
-   - `fastcp.conf.example`
-   - `LICENSE`, `LICENSE-WinDivert.txt`, `NOTICE-WinDivert.md`
-2. Copy `fastcp.conf.example` to **`fastcp.conf` in the same folder as `fastcp.exe`** and edit it:
-
-   ```ini
-   key = YOUR_SECRET_FROM_THE_SERVER
-   remote = YOUR_SERVER_IP:8080
-   dev = auto
-   local = 127.0.0.1:8443
-   sport = 24680
-   stats = true
-   ```
-
-   `dev` can be:
-   - `auto` (or empty) — picks the first non-loopback IPv4 adapter that has a default gateway;
-   - a substring of the adapter description or internal adapter name, e.g. `Wi-Fi`, `Ethernet`, `Realtek`, `Intel`;
-   - an explicit local IPv4 address, e.g. `192.168.1.50` — this is the most deterministic choice on multi-homed machines (VPNs, Hyper-V/WSL virtual adapters, etc.).
-
-   If the value cannot be found or is ambiguous, fastcp prints the available IPv4 adapters (`description [ip] adapter_name`) so you can copy the right one.
-
-3. Run it (no separate "open PowerShell as Administrator" step needed: the exe requests UAC elevation via its manifest):
-   - **Easiest:** double-click `fastcp.exe`. Because `fastcp.conf` is beside it, the exe asks for Administrator (UAC) and starts in **client mode** using that config.
-   - Or right-click `fastcp.exe` → **Run as administrator** (same effect; any mode).
-   - Or from any terminal / PowerShell:
-
-   ```powershell
-   .\fastcp.exe client
-   ```
-
-   Or pass flags explicitly (they override `fastcp.conf`):
-
-   ```powershell
-   .\fastcp.exe client --dev auto --key "YOUR_SECRET" --remote 203.0.113.10:8080 --local 127.0.0.1:8443 --stats
-   ```
-
-   The same binary also runs the server on Windows:
-
-   ```powershell
-   .\fastcp.exe server --dev auto --key "YOUR_SECRET" --port 8080 --target 127.0.0.1:8443 --stats
-   ```
-
-4. **No firewall rule or Npcap is needed.** WinDivert intercepts and drops matching inbound fake-TCP packets and (in ICMP mode) matching ICMP echo requests before the Windows stack, so Windows never answers with RSTs or its own echo replies. Windows Firewall/edge filtering must still allow the chosen port/ICMP through the network path (the packets are injected at the network layer). ICMP mode uses `--mode icmp` on both sides or server `--mode both`; `remote` may be just the server IPv4 (or IPv4:port with the port ignored).
-
-> **Status note:** the Windows backend is cross-compiled with **MSVC (`x86_64-pc-windows-msvc`, static CRT)** using `cargo-xwin` + `clang-cl`/`llvm-lib`/`llvm-windres` + `lld-link` (see [Cross-compile for Windows x86_64 with MSVC](#cross-compile-for-windows-x86_64-with-msvc-from-macoslinux)). The resulting PE imports only `KERNEL32.dll`, `WS2_32.dll`, `bcryptprimitives.dll`, `ntdll.dll` and `api-ms-win-core-synch-l1-2-0.dll` (no `VCRUNTIME140.dll`, no UCRT `api-ms-win-crt-*`, no `wpcap.dll`). It has not yet been runtime-tested on a physical Windows machine in the development environment. **v0.2.3** makes idle keepalives encrypted zero-length data packets (not bare ACK-only), addressing the Windows-only `no inbound traffic for 45s, re-handshaking` idle disconnects reported on v0.2.x. **v0.2.4** makes the Windows wait event-driven (`WaitForMultipleObjects` on the WinDivert RX event plus WSA events for local UDP sockets), removing the ~10 ms latency penalty caused by 2 ms `WSAPoll` timeouts being quantized to the default ~15.6 ms Windows timer tick. **v0.2.5** enables ARMv8 crypto on macOS arm64, encrypts/decrypts in place without per-packet copies, pools the WinDivert RX queue, and tunes socket/BPF/WinDivert buffers for lower worst-case latency. **v0.2.6** makes `dev = auto` (the default when `dev`/`--dev` is omitted) work on Linux and macOS too: clients auto-select the interface routed to the server, servers use the default-route interface, and interface names or local IPv4 addresses remain supported. WinDivert (2.2.2) itself is a mature, signed WFP driver, but if something does not work, run with `FASTCP_DEBUG=1` (`$env:FASTCP_DEBUG=1`) and open an issue with the output. `FASTCP_DEBUG=1` prints the extraction directory, filters, and WinDivert errors. On first run the driver service `WinDivert` is installed automatically; to remove it: `sc.exe stop WinDivert` then `sc.exe delete WinDivert` (or delete the extracted files and reboot).
-
-### Client on macOS
-
-```bash
-# find your active interface (e.g. en0, en5)
-route get default | awk '/interface:/{print $2}'
-
-sudo ./fastcp client \
-  --dev auto \
-  --key 'YOUR_SECRET_FROM_THE_SERVER' \
-  --remote 203.0.113.10:8080 \
-  --local 127.0.0.1:18444 \
-  --stats
+```ini
+key = change-me-to-a-strong-secret
+mode = icmp
+remote = 203.0.113.10   # ICMP has no port; IP:port is accepted and the port is ignored
+dev = auto
+local = 127.0.0.1:18444
+stats = true
 ```
 
-Or put the values into `fastcp.conf` next to the binary (`dev = auto`, or omit `dev`) and run:
+Config syntax and keys:
 
-```bash
-sudo ./fastcp client
-```
+- Format: `key = value` (a single `:` is also accepted). `#` and `;` start comments; blank lines are ignored; values may be single- or double-quoted; UTF-8 BOM is tolerated.
+- Unknown keys or invalid values print an error with the file path and line number, and exit with status 2.
+- If no config file exists, CLI flags are required as before.
 
-`sudo` (root) is required to open `/dev/bpf*` and raw sockets. The bundled binary is for Apple Silicon (`arm64`).
+| Key | Aliases | Value |
+|---|---|---|
+| `key` | `psk`, `secret` | Pre-shared secret (same as server `--key`). |
+| `mode` | `transport`, `proto` | `tcp` (default) or `icmp`. `both` is not supported on clients. |
+| `dev` | `device`, `iface` | Default `auto`; see `--dev` above. |
+| `remote` | `server` | `IPV4:PORT` for `tcp`; `IPV4` (or `IPV4:PORT`, port ignored) for `icmp`. |
+| `local` | `listen` | Local UDP listen address, default `127.0.0.1:18444`. |
+| `sport` | — | Optional fixed fake-TCP source port. |
+| `stats` | — | `1/true/yes/on` or `0/false/no/off`. |
 
-### Client on Linux
+### Platform notes
 
-```bash
-ip route get 203.0.113.10   # shows the outgoing interface, e.g. eth0 / wlan0
-
-sudo iptables -C INPUT -p tcp --sport 8080 -j DROP 2>/dev/null || \
-  sudo iptables -I INPUT -p tcp --sport 8080 -j DROP
-
-sudo ./fastcp client \
-  --dev eth0 \
-  --key 'YOUR_SECRET_FROM_THE_SERVER' \
-  --remote 203.0.113.10:8080 \
-  --local 127.0.0.1:18444 \
-  --stats
-```
-
-Or use `fastcp.conf` next to the binary (`dev = auto`, or omit `dev`) and run `sudo ./fastcp client`. Root/CAP_NET_RAW is required.
+- **Linux**: run as root. For fake-TCP clients, add `iptables -I INPUT -p tcp --sport 8080 -j DROP` to suppress local RSTs.
+- **macOS**: run with `sudo`. For ICMP mode, the client opens an `IPPROTO_ICMP` raw TX socket and a BPF filter for inbound echo replies matching the expected echo body.
+- **Windows**: run as Administrator (the exe prompts via UAC). WinDivert intercepts matching inbound fake-TCP and ICMP echo packets before the Windows stack, so no firewall rule is required for local RST/echo-reply suppression. Windows Firewall/edge filtering must still permit the tunnel traffic on the network.
+- **NAT / multiple clients**: fake-TCP clients behind the same NAT should use distinct `--sport` values; ICMP clients are separated by their 64-bit `session_id`.
 
 ---
 
 ## Running a VPN over fastcp (Hysteria2 Example)
 
-`fastcp` is transport-only. A typical deployment tunnels **Hysteria2** through it:
+`fastcp` is a transport tunnel; pair it with a VPN/UDP protocol such as Hysteria2.
 
-```
+```text
 Clash / mihomo / Hysteria2 client ──UDP 127.0.0.1:8443──► fastcp client
-        ──fake TCP (TCP 8080)──► fastcp server ──UDP 127.0.0.1:8443──► Hysteria2 server
+        ──fake-TCP (TCP 8080) or ICMP──► fastcp server ──UDP 127.0.0.1:8443──► Hysteria2 server
 ```
 
-### 1. Hysteria2 server
-
-Configure Hysteria2 to listen on loopback UDP, e.g. `/etc/hysteria/config.yaml`:
+1. Configure Hysteria2 to listen on loopback UDP, for example `/etc/hysteria/config.yaml`:
 
 ```yaml
 listen: 127.0.0.1:8443
@@ -495,95 +478,157 @@ auth:
   password: "YOUR_HYSTERIA_PASSWORD"
 ```
 
-### 2. fastcp server
+2. Start fastcp server with both transports (or choose `--mode tcp` / `--mode icmp`):
 
 ```bash
-fastcp server --mode both --dev eth0 --key 'FASTCP_SECRET' --port 8080 --target 127.0.0.1:8443
+sudo fastcp server --mode both --dev eth0 --key 'FASTCP_SECRET' --port 8080 --target 127.0.0.1:8443
 ```
 
-Use `--mode both` to accept both fake-TCP and ICMP clients from this one process, or set `--mode tcp` / `--mode icmp` for a single transport (or use the systemd unit from [Server Setup](#server-setup)).
-
-### 3. fastcp client
-
-`fastcp.conf` next to the client binary:
+3. Configure a fastcp client (for example on a local port that your VPN client connects to):
 
 ```ini
 key = FASTCP_SECRET
-mode = tcp              # or: mode = icmp, remote = 203.0.113.10 (no port)
-remote = 203.0.113.10:8080
-dev = auto              # Linux/macOS: auto / interface / IPv4; Windows: auto / adapter substring / IPv4
-local = 127.0.0.1:8443  # Hysteria2 client will connect here
+mode = icmp              # or: mode = tcp, remote = 203.0.113.10:8080
+remote = 203.0.113.10    # ICMP; use 203.0.113.10:8080 for fake-TCP
+dev = auto
+local = 127.0.0.1:8443
 stats = true
 ```
 
-Run `fastcp client` as Administrator (Windows) or with `sudo` (macOS/Linux). For an ICMP client, change `mode = icmp` and set `remote = 203.0.113.10` (an `:port` suffix is accepted and ignored).
+Run the client with `sudo` on Linux/macOS or as Administrator on Windows.
 
-### 4. Hysteria2 client (mihomo / Clash Meta)
-
-Point the Hysteria2 client at the local fastcp UDP port (`127.0.0.1:8443`):
-
-```yaml
-proxies:
-  - name: hy2-via-fastcp
-    type: hysteria2
-    server: 127.0.0.1
-    port: 8443
-    password: "YOUR_HYSTERIA_PASSWORD"
-    sni: your.hysteria.sni.example
-    skip-cert-verify: true
-    obfs: salamander
-    obfs-password: "YOUR_OBFS_PASSWORD"
-```
-
-> **Bandwidth settings:** mihomo requires integer values, not strings (`"50 Mbps"` fails to dial). For the tested link use `up: 50`, `down: 120`–`140`; this gave **~85–94 Mbps** download and ~46–58 Mbps upload (line upload ceiling). Without `up`/`down` (BBR) it is a little slower (~51–85 Mbps and more variable). Do not set aggressive values far above the tunnel capacity (~110–113 Mbps sustained raw); that only adds loss.
->
-> **MTU / packet size:** keep Hysteria2's QUIC path-MTU discovery enabled (default) and let fastcp's 1400 B cap steer QUIC packet sizes; this measured ~85–94 Mbps. Setting `quic.disablePathMTUDiscovery: true` on the Hysteria2 server also works stably (~80–85 Mbps) but uses smaller QUIC packets and is slightly slower here. Do **not** raise fastcp's payload limit to 1424 B / 1500 B outer on PPPoE/1492-MTU links: throughput collapses to ~60 Mbps.
-
-Other UDP VPNs work the same way: point their client-side server address at fastcp's `--local` UDP port and their server-side listen address at fastcp's `--target`.
+4. Point your Hysteria2/mihomo client at the local fastcp UDP port (`127.0.0.1:8443`). For best throughput with the measured path, keep PMTU enabled and use integer values such as `up: 50`, `down: 120`–`140` (not strings like `"50 Mbps"`).
 
 ---
 
-## Performance
+## Performance and Resource Usage
 
 ### Test setup
 
-- Server: Linux x86_64 VPS, 2 vCPU, connected over TCP 8080 (fake TCP).
-- Client: macOS arm64 over Wi-Fi; idle transport RTT measured **avg 53.8 ms** (min 52.5, max 60.5) at the UDP level.
+The numbers below are from the v0.2.4 benchmark series on the same test path; v0.2.5 buffering/crypto-placement changes and the v0.3.0 ICMP transport were not re-benchmarked for throughput. Use them as engineering measurements, not as guaranteed ISP speeds.
+
+- **Server**: Linux x86_64 VPS, 2 vCPU, TCP 8080 fake-TCP path.
+- **Client**: macOS arm64 over Wi-Fi; idle transport RTT averaged **53.8 ms** (min 52.5 ms, max 60.5 ms) at the UDP level.
 - Paced UDP benchmark; download and upload measured separately.
 
-### Current build (1400 B payload cap)
+### Throughput and resource usage
 
 | Metric | Result |
 |---|---|
 | Sustained download, 1400 B payload, 150 Mbps offered for 8 s | ~150 Mbps for first 2 s, then **~110–113 Mbps** (per-second: 150, 150, 129, 111, 111, 110, 112, 112) |
-| Sustained download, 1408 B payload (1484 B outer) | **~113–114 Mbps** |
-| Sustained download, 1416 B payload (1492 B outer) | **~62 Mbps** (MTU cliff) |
-| Sustained download, 1424 B payload (1500 B outer) | **~63 Mbps** |
-| Upload, 1200 B payload, 80 Mbps offered for 5 s | ~58 Mbps (~36.7 MB received; line upload ceiling 60–80 Mbps depending on time) |
-| **Hysteria2 over fastcp**, PMTU enabled, `up: 50`, `down: 120–140` | **~85–94 Mbps** down (50 MB: 4.27–4.73 s), ~46–58 Mbps up |
-| Hysteria2 over fastcp, PMTU disabled (`disablePathMTUDiscovery: true`) | ~79–85 Mbps down |
-| Hysteria2 over fastcp, old 1424 B cap + PMTU enabled | ~51–58 Mbps (outer 1493–1500 B packets hit the MTU cliff) |
-| Server RSS | ~2.2–2.5 MB (idle → active) |
-| Client RSS | ~1.0–1.8 MB |
-| Server CPU | ~0–4% at 110–150 Mbps down; 3–6% at 60 Mbps up |
-| Client CPU | ~48–50% at 150 Mbps down; 10–12% at 60 Mbps up |
-| Binary size | Linux ~501 KB (513 KB with current changes) · macOS ~433 KB · Windows ~663 KB (MSVC static CRT + embedded WinDivert DLL+SYS ≈ 138 KB) |
+| Sustained download, 1408 B payload (1484 B outer) | ~113–114 Mbps |
+| Sustained download, 1416 B payload (1492 B outer) | ~62 Mbps (MTU cliff) |
+| Sustained download, 1424 B payload (1500 B outer) | ~63 Mbps |
+| Upload, 1200 B payload, 80 Mbps offered for 5 s | ~58 Mbps (line upload ceiling 60–80 Mbps depending on time) |
+| **Hysteria2 over fastcp**, PMTU enabled, `up: 50`, `down: 120–140` | **~85–94 Mbps down**, ~46–58 Mbps up |
+| Hysteria2 over fastcp, PMTU disabled | ~79–85 Mbps down |
+| Hysteria2 over fastcp, old 1424 B cap + PMTU | ~51–58 Mbps (outer packets hit the MTU cliff) |
+| **Server memory (RSS)** | **~2.2–2.5 MB** idle → active; v0.3.0 `--mode both` live server measured ~2.4 MB |
+| **Client memory (RSS)** | **~1.0–1.8 MB** |
+| **Server CPU** | **~0–4% of one core** at 110–150 Mbps down; **~3–6%** at 60 Mbps up |
+| **Client CPU** | **~48–50%** at 150 Mbps down; **~10–12%** at 60 Mbps up |
+| Binary size (v0.3.0) | Linux ~545 KB (`.tar.gz` ~281 KB) · macOS ~500 KB · Windows ~703 KB (static CRT + embedded WinDivert DLL/SYS) |
 
-> The measured table above is from the v0.2.4 benchmark run; v0.2.5 changes crypto placement/buffering and has not been re-benchmarked yet.
+### Path shaping (observed on the test link)
 
-### Sustained path shaping (observed)
+The tested path gives a fake-TCP flow a short burst (~150–200 Mbps for ~2 s at 1400–1408 B payload), then settles to **~110–113 Mbps sustained**. Larger outer packets (≥1492 B) fall off a cliff (~62 Mbps). Replacing payloads with TLS-application-data-looking records (`17 03 03 ...`) produced the same sustained ~112 Mbps, and a patterned payload produced ~110 Mbps, so this shaping is not simple payload-signature filtering; payload obfuscation alone does not remove it. Real TCP (Snell direct, 337–340 Mbps) and real UDP (Hysteria2 direct, up to ~460 Mbps) are not subject to this fake-TCP shaping.
 
-The tested path gives a fake-TCP flow a short burst (~150–200 Mbps for ~2 s at 1400–1408 B payload), then settles to **~110–113 Mbps** sustained. Larger outer packets (≥1492 B) fall off a cliff (~62 Mbps). A lab experiment that replaced the download payload with TLS-application-data-style records (`17 03 03 ...`) produced the same sustained 112 Mbps, and a pattern payload produced 110 Mbps, so this shaping is not simple payload-signature filtering; obfuscating the payload alone does not remove it. Real TCP (Snell direct, 337–340 Mbps) and real UDP (Hysteria2 direct, up to ~460 Mbps) are not subject to this fake-TCP shaping.
+**Multi-flow test:** two concurrent fastcp flows from the same client each got ~83 Mbps for the first 2 s and then ~54 Mbps each — **~107 Mbps total sustained**, essentially the same as one flow's ~110–113 Mbps. The shaping is aggregate on this path; adding flows does not increase throughput.
 
-**Multi-flow test:** two concurrent fastcp flows from the same client (after fixing NAT source-port rewriting with the port-independent v2 handshake) each received ~83 Mbps for the first 2 s and then ~54 Mbps each — **~107 Mbps total sustained**, essentially identical to the single-flow ~110–113 Mbps ceiling. The shaping on this path is aggregate (shared across concurrent flows), so adding flows does not increase throughput; it only adds reordering/CPU overhead. Upload remains limited by the line's ~60–80 Mbps upload capacity.
+### ICMP mode performance
+
+ICMP mode uses the same batched event loop, AES-256-GCM cryptography, replay window, and 1400 B payload cap as fake-TCP, with smaller outer packets (1464 B max) and no ACK packets. Throughput in practice depends heavily on the path's ICMP rate limits and provider policies and was not benchmarked on the test path; use `--stats` to measure your own server/client link.
+
+---
+
+## fastcp vs udp2raw
+
+### Measured comparison (same server link)
+
+| Path | Download | Upload |
+|---|---|---|
+| **fastcp fake-TCP**, 1400 B payload, 8 s sustained | **~110–113 Mbps** | ~58–69 Mbps (line-limited) |
+| **fastcp fake-TCP**, 1400 B payload, short burst | **150 → 150, 200 → 181 Mbps** (~2 s) | 60 → 60 Mbps |
+| **Hysteria2 over fastcp**, 1400 B cap, PMTU enabled | **~85–94 Mbps** | ~46–58 Mbps |
+| `udp2raw` raw, 1200 B payload | 143 Mbps | ~80 Mbps |
+| `udp2raw` raw, 1400 B payload | 83 Mbps | ~0 Mbps (MTU cliff) |
+| Snell (KCP) inside `udp2raw` | 58.9 / 53.5 Mbps | 51.7 / 37.9 Mbps |
+| Hysteria2 (QUIC) inside `udp2raw` | 53.5–56.8 Mbps | 53.3–71.6 Mbps |
+| Snell direct (real TCP, no tunnel) | 337–340 Mbps | 51–82 Mbps |
+| Hysteria2 direct (real UDP, no tunnel) | up to ~460 Mbps | line-limited |
+
+### Where fastcp wins
+
+- **~2× higher sustained download** for real tunneled protocols: Hysteria2/Snell inside `udp2raw` top out around **~55–59 Mbps**, while fastcp reaches **~110–113 Mbps** sustained (and ~150–180 Mbps in short bursts, roughly **3×**).
+- **Hysteria2 throughput**: **~85–94 Mbps** over fastcp versus **~53–57 Mbps** over `udp2raw` on the same link.
+- **No packet-size cliff at the chosen cap**: `udp2raw` raw throughput collapses from 143 Mbps at 1200 B payload to 83 Mbps down / ~0 Mbps up at 1400 B on this path. fastcp caps payloads at 1400 B (outer 1476 B TCP / 1464 B ICMP), safely below the cliff.
+- **CPU efficiency**: `udp2raw` saturated **99–110% of one core** on the server during raw downloads and ~116% on the Mac client during uploads (single-core CPU-bound, software AES-CBC + HMAC-SHA1, per-packet raw socket work, limited batching). fastcp uses **~0–4% of one core** on the server at 110–150 Mbps down and **~3–6%** at 60 Mbps up, thanks to batched syscalls and hardware AES-GCM.
+- **Memory**: fastcp server RSS stays around **2.2–2.5 MB** even with active sessions.
+
+### Important caveats
+
+- On raw transport-only throughput at 1200 B payload, `udp2raw` reached **143 Mbps download** on the test link, higher than fastcp's sustained ~110–113 Mbps shaped ceiling (fastcp's short burst is ~150–200 Mbps). The fastcp advantage is largest with real tunneled protocols, where `udp2raw` is CPU/buffering-limited, and because fastcp avoids the 1400 B MTU cliff.
+- Upload results are **mixed/comparable**, not uniformly better: Hysteria2 over fastcp measured ~46–58 Mbps up versus ~53–72 Mbps over `udp2raw`, and raw `udp2raw` at 1200 B reached ~80 Mbps. Upload is close to the test line's 60–80 Mbps ceiling in both cases.
+- The test path imposes fake-TCP shaping around ~110–113 Mbps; other networks may allow more, and ISP ICMP rate limits may make ICMP mode slower or unusable while fake-TCP works (or vice versa). Treat the numbers as comparative measurements on one link, not universal guarantees.
 
 ### Why udp2raw was the bottleneck
 
-1. **Single-core CPU saturation** — on the same server, `udp2raw` consumed 99–110% of one core during raw downloads and the Mac client hit ~116% CPU during uploads: per-packet raw sockets, software AES-CBC + HMAC-SHA1, extra copies, and limited batching.
-2. **Packet-size cliff** — raw `udp2raw` at 1400 B payload exceeded the safe size on the tested path and collapsed from 143 Mbps (1200 B) to 83 Mbps down and ~0 Mbps up. `fastcp` now caps UDP payloads at 1400 B (outer 1476 B), staying safely below the ~1484–1492 B cliff.
-3. **Tunnel-in-tunnel overhead** — Snell/KCP and Hysteria2/QUIC add their own ACK, retransmit, and congestion-control reactions on top of fake-TCP drops, capping them around 55–60 Mbps inside `udp2raw`; inside `fastcp` with the safe 1400 B cap, Hysteria2 reaches **~85–94 Mbps**.
+1. **Single-core CPU saturation** — per-packet raw socket handling, software AES-CBC + HMAC-SHA1, extra copies, and limited batching.
+2. **Packet-size cliff** — outer packets above roughly 1375–1400 B lost throughput sharply on the test path.
+3. **Tunnel-in-tunnel overhead** — Snell/KCP and Hysteria2/QUIC add their own ACK, retransmit, and congestion-control reactions on top of outer drops, capping them around 55–60 Mbps inside `udp2raw`.
 
-`fastcp` removes bottlenecks (1) and (2) with batched syscalls (`recvmmsg`/`sendmmsg` on Linux, BPF multi-record reads on macOS, batched WinDivert `RecvEx`/`SendEx` on Windows), AES-256-GCM using hardware acceleration, keyed-BLAKE3 authentication without extra packets, compact session state, and MTU-safe packet sizing. The remaining ~110–113 Mbps sustained ceiling is the path's fake-TCP shaping on that link, not CPU or fastcp crypto.
+fastcp removes bottlenecks (1) and (2) with batched syscalls, hardware AES-GCM, keyed-BLAKE3 authentication without extra packets, compact session state, and MTU-safe sizing. The remaining ~110–113 Mbps sustained ceiling on this link is path shaping, not fastcp CPU or crypto.
+
+---
+
+## Security Notes
+
+- **Pre-shared key model**: all security derives from `--key`. Use a long random secret (for example, `openssl rand -hex 24`). Anyone who knows the key can use the tunnel; there is no per-user authentication or accounting.
+- **Cryptography**: AES-256-GCM provides per-datagram confidentiality and integrity; monotonic counters prevent replay (1024-packet sliding window) and are paired with BLAKE3-keyed handshake material for peer authentication. There is **no forward secrecy** (static PSK); rotate the key if it leaks.
+- **Handshake binding**:
+  - Fake-TCP handshake material excludes IP addresses and ports (v2), supporting NAT and upstream source-port rewriting. Legacy v1 handshakes remain accepted for compatibility.
+  - ICMP handshakes bind `(ts_c, ts_s, session_id)` and the PSK, not IP addresses or echo id/seq, so NAT rewrites do not break sessions.
+- **Traffic visibility**: fake-TCP looks like TCP to simple filters but does not guarantee stealth against deep packet inspection. ICMP headers (type/code/id/seq) and packet sizes are visible just like TCP headers; ICMP is not inherently stealthier. Use payload-level obfuscation such as Hysteria2 Salamander if DPI resistance is needed.
+- **Kernel suppression**: on Linux servers, do not omit the DROP rules; otherwise the kernel can answer with RSTs or ICMP echo replies instead of or alongside fastcp. Windows uses WinDivert to drop matching inbound packets before the stack.
+- **Privileges**: raw packet I/O requires root/Administrator. Run fastcp on a dedicated host/VM or under a dedicated service account with only the required capabilities. Protect the key and service unit file.
+- **No reliability layer**: fastcp forwards UDP datagrams without retransmission, duplication, or FEC. Packet loss passes through to the inner protocol; use a reliable inner protocol (QUIC/Hysteria2/TCP) or tolerate loss. Under overload, kernel socket buffers can still drop packets; Linux requests 1 MiB buffers with `SO_RCVBUFFORCE`/`SO_SNDBUFFORCE` when permitted.
+
+---
+
+## Limitations
+
+- IPv4 only; no IPv6 transport. Inner UDP payloads are treated as opaque bytes.
+- Inner UDP datagrams larger than **1400 B** are dropped to keep outer packets MTU-safe (1476 B fake-TCP / 1464 B ICMP). Configure inner protocols such as Hysteria2/QUIC PMTU accordingly.
+- One UDP target (`--target`) per server process; one fake-TCP port per server process; one ICMP endpoint per server process. ICMP has no L4/logical port parameter yet (reserved bytes are kept zero for a future extension).
+- Each client process uses one transport (`tcp` or `icmp`); the server can serve both with `--mode both`.
+- Linux server requires iptables/nftables rules to suppress kernel RSTs and ICMP echo replies; macOS requires root (`/dev/bpf*`); Windows requires Administrator.
+- No forward secrecy, per-client keys, traffic shaping, or QoS.
+- Payload obfuscation is not implemented; use the obfuscation features of the tunneled protocol.
+- Windows backend is cross-compiled with MSVC and compile-checked, but has not yet been runtime-tested on a physical Windows host in this development environment.
+- `fastcp` is a transport tunnel, not a full VPN; pair it with Hysteria2, WireGuard, or another VPN/protocol for authentication, routing policy, and reliable transport as needed.
+
+---
+
+## Troubleshooting
+
+| Symptom | Likely cause / fix |
+|---|---|
+| Client prints `no IPv4 address on <dev>` / `no IPv4 adapter matches` / `could not auto-detect` | Wrong interface/adapter selector. Leave `dev = auto`, or use an explicit interface (`en5`/`eth0`), a local IPv4 address, or a Windows adapter substring (`Wi-Fi`, `Ethernet`, `Realtek`). |
+| Nothing works, no handshake | Allow **TCP `<port>`** for fake-TCP and **ICMP Echo Request** for ICMP in the provider firewall. Make sure the server has the matching iptables DROP rules and the client `--mode` matches the server (`tcp`/`icmp`, or server `both`). |
+| ICMP mode: works locally but not over the Internet, or ping to server fails | Provider/firewall blocks inbound ICMP Echo Request. Also ensure no old `udp2raw` ICMP service/rules conflict with fastcp, and the server has `iptables -I INPUT -p icmp --icmp-type echo-request -j DROP` so the kernel does not answer instead of fastcp. Ping to the server not responding is expected while this rule is active; test with a fastcp ICMP client instead. |
+| ICMP mode: Linux client sees unexpected ICMP replies | The local kernel may also reply if traffic loops locally; fastcp rejects mismatched/corrupt replies cryptographically. A real remote server with the DROP rule suppresses kernel replies. |
+| Handshake works then stalls after ~128 KiB | Use a current build (ACK-only data packets, window 64240, cumulative ACKs). Old PSH + small-window framing triggers a middlebox stall on some paths. |
+| Server does not see any packets | Wrong `--dev`, missing root/Administrator privileges, or on Windows a WinDivert load failure. Set `FASTCP_DEBUG=1` on the client and check `journalctl -u fastcp -f` on the server. |
+| Low throughput inside Hysteria2 | Keep inner UDP payload ≤ 1400 B. Enable PMTU; in mihomo use integer `up: 50`, `down: 120`–`140` rather than strings or very high values. |
+| Throughput collapses to ~60 Mbps with large packets | Outer packets near 1500 B exceed a 1492 B path MTU. Use the current build (1400 B cap → 1476 B outer fake-TCP / 1464 B ICMP). |
+| Two fake-TCP clients behind the same NAT confuse sessions | Give each client a different `--sport` / `sport` value. |
+| Windows client disconnects after ~45 s idle (`no inbound traffic for 45s, re-handshaking`) | Fixed in v0.2.3+ with encrypted zero-length keepalives. Update both client and server. With `FASTCP_DEBUG=1`, `raw rx 1 packets` every ~2 s means keepalives arrive; none means security software/network path is dropping them. |
+| Windows: `WinDivertOpen ... Administrator privileges required (error 5)` | Run `fastcp.exe` as Administrator (accept the UAC prompt or use an Administrator terminal). |
+| Windows: `cannot create WinDivert directory` / `cannot load embedded WinDivert.dll` | `%LOCALAPPDATA%` is not writable (locked-down profile or antivirus). Check permissions/AV; files extract to `%LOCALAPPDATA%\fastcp\windivert-2.2.2\`. |
+| Windows: `ERROR_DRIVER_BLOCKED (1275)` / `invalid digital signature (577)` / `BFE disabled (1753)` | Blocked by security software/VM policy, driver signature enforcement, or disabled Base Filtering Engine. Enable BFE or allow the signed WinDivert driver. |
+| Windows: `adapter ... is ambiguous` | Use an explicit local IPv4 address (for example `dev = 192.168.1.50`) or a more specific adapter description from the printed list. |
+| Linux server sends RST / connection reset | Add the fake-TCP iptables DROP rule and keep it in the systemd unit `ExecStartPre`. |
+| Linux ICMP mode: kernel replies instead of fastcp | Add `iptables -I INPUT -p icmp --icmp-type echo-request -j DROP` and make sure it runs before `fastcp` traffic is processed. |
 
 ---
 
@@ -591,10 +636,10 @@ The tested path gives a fake-TCP flow a short burst (~150–200 Mbps for ~2 s at
 
 ### Prerequisites
 
-- Rust toolchain 1.77+ (tested with Rust 1.101).
-- Linux/macOS host; Cargo.
+- Rust 1.77+ (tested with Rust 1.101).
+- Linux or macOS build host; Cargo.
 
-### Native build (current platform)
+### Native build
 
 ```bash
 cargo build --release
@@ -605,7 +650,7 @@ Output: `target/release/fastcp`.
 
 ### Cross-compile for Linux x86_64 (from macOS)
 
-The helper `zigcc-linux.sh` wraps Zig's C compiler as the linker:
+`zigcc-linux.sh` wraps Zig's C compiler as the linker:
 
 ```bash
 chmod +x zigcc-linux.sh
@@ -617,105 +662,37 @@ Output: `target/x86_64-unknown-linux-gnu/release/fastcp`.
 
 ### Cross-compile for Windows x86_64 with MSVC (from macOS/Linux)
 
-The official Windows release is built with the **MSVC** toolchain (`x86_64-pc-windows-msvc`) and a **static CRT**, the same recipe used for our other Windows Rust apps (`udp2gui`, `dazi`). No MinGW-w64 runtime, no VC++ redistributable and no Npcap are needed on the target machine.
+Official Windows releases use the MSVC toolchain with a static CRT. No MinGW runtime, VC++ redistributable, or Npcap is needed on the target machine.
 
 ```bash
 ./scripts/build-windows.sh
 ```
 
-The script installs `cargo-xwin` and the `x86_64-pc-windows-msvc` target if missing, then runs `cargo xwin build --release --locked --target x86_64-pc-windows-msvc` with `RUSTFLAGS="-C target-feature=+crt-static -C link-arg=/ignore:4099"` and packages `dist/fastcp-v0.3.0-windows-x86_64.exe` + `.zip`.
+The script installs `cargo-xwin` and the `x86_64-pc-windows-msvc` target if missing, builds with `RUSTFLAGS="-C target-feature=+crt-static -C link-arg=/ignore:4099"`, compiles the UAC manifest/resources, and packages `dist/fastcp-v0.3.0-windows-x86_64.exe` + `.zip`.
 
 Requirements:
-- `rustup` + `cargo-xwin` (the script installs `cargo-xwin` if missing).
-- LLVM tools: `clang-cl`, `llvm-lib`, `llvm-windres` (`lld-link` is optional; falls back to the Rust toolchain's `rust-lld`). On macOS: `brew install llvm` (tested with `llvm@22`, discovered automatically under `/opt/homebrew/opt/llvm@*/bin`); on Debian/Ubuntu: `apt install clang llvm`.
-- `build.rs` compiles `windows/fastcp.rc` + `windows/fastcp.exe.manifest` with `llvm-windres --target=pe-x86-64` into a COFF resource object and links it into the exe, which gives the `requireAdministrator` UAC manifest. (`WINDRES` overrides the resource compiler; GNU builds use `x86_64-w64-mingw32-windres`.)
+- `rustup` + `cargo-xwin` (installed automatically by the script if missing).
+- LLVM tools: `clang-cl`, `llvm-lib`, `llvm-windres` (`lld-link` optional; falls back to the toolchain `rust-lld`). On macOS: `brew install llvm` (tested with `llvm@22`, found automatically under `/opt/homebrew/opt/llvm@*/bin`); on Debian/Ubuntu: `apt install clang llvm`.
+- `build.rs` compiles `windows/fastcp.rc` and `windows/fastcp.exe.manifest` for the `requireAdministrator` UAC manifest. (`WINDRES` overrides the resource compiler.)
 
-Output: `target/x86_64-pc-windows-msvc/release/fastcp.exe` (also packaged into `dist/`).
-
-> **Verified PE properties of the MSVC build:** linker version 14.0, subsystem 6.0, `.rsrc` section containing the `requireAdministrator` manifest, embedded WinDivert 2.2.2 binaries, and imports limited to `KERNEL32.dll`, `WS2_32.dll`, `bcryptprimitives.dll`, `ntdll.dll`, `api-ms-win-core-synch-l1-2-0.dll` (static CRT: no `VCRUNTIME140.dll`, no `api-ms-win-crt-*`, no `wpcap.dll`).
-
-<details>
-<summary>Alternative: MinGW-w64 (x86_64-pc-windows-gnu) — not used for official releases</summary>
-
-```bash
-rustup target add x86_64-pc-windows-gnu
-CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER=x86_64-w64-mingw32-gcc \
-  cargo build --release --target x86_64-pc-windows-gnu
-```
-
-Output: `target/x86_64-pc-windows-gnu/release/fastcp.exe`.
-`build.rs` uses `x86_64-w64-mingw32-windres` (or `$WINDRES`) for the resource object. GNU builds depend on UCRT runtime DLLs (`api-ms-win-crt-*`) and are kept only as a fallback.
-
-</details>
-
-### Release artifacts
-
-Version `v0.3.0` artifacts attached to the GitHub Release:
+### Release artifacts (v0.3.0)
 
 | Asset | Contents |
 |---|---|
-| `fastcp-v0.3.0-linux-x86_64` / `.tar.gz` | Linux binary (+ `fastcp.conf.example`, docs) |
-| `fastcp-v0.3.0-macos-arm64` / `.tar.gz` | macOS arm64 binary (+ docs) |
-| `fastcp-v0.3.0-windows-x86_64.exe` / `.zip` | MSVC static-CRT Windows binary (`fastcp.exe` with embedded WinDivert 2.2.2 + `fastcp.conf.example` + licenses/notices) |
-| `SHA256SUMS` | SHA-256 checksums for all assets |
+| `fastcp-v0.3.0-linux-x86_64` / `.tar.gz` | Linux x86_64 binary (`fastcp`, `fastcp.conf.example`, `README.md`, `LICENSE`) |
+| `fastcp-v0.3.0-macos-arm64` / `.tar.gz` | macOS arm64 binary (`fastcp`, `fastcp.conf.example`, `README.md`, `LICENSE`) |
+| `fastcp-v0.3.0-windows-x86_64.exe` / `.zip` | MSVC static-CRT Windows binary with embedded WinDivert 2.2.2 + `fastcp.conf.example` + licenses/notices |
+| `SHA256SUMS` | SHA-256 checksums for the release assets |
 
 ---
 
-## Troubleshooting
-
-| Symptom | Likely cause / fix |
-|---|---|
-| Client prints `no IPv4 address on <dev>` / `no IPv4 adapter matches` / `could not auto-detect` | Wrong interface/adapter selector. Leave `dev = auto` (default) to pick the interface routed to the server; otherwise use an explicit interface (`en5`/`eth0`), a local IPv4 address, or on Windows an adapter description substring (`Wi-Fi`, `Ethernet`, `Realtek`). |
-| Nothing works, no handshake | Server firewall/security group must allow **TCP `<port>`** (e.g. 8080) for fake-TCP, or **ICMP Echo Request** for `--mode icmp`/`--mode both`. Check the matching iptables DROP rules exist on the server; without the TCP rule the kernel sends RSTs, without the ICMP rule the kernel replies itself. Confirm the client `--mode` matches the server (`tcp`/`icmp`, or server `both`). |
-| ICMP mode: handshake succeeds/works locally but no reply over the Internet, or ping does not reach server | Provider/firewall must allow inbound ICMP Echo Request (type 8). Also make sure you are not still running `udp2raw` ICMP on the same IP with conflicting drop rules, and that only `fastcp server --mode icmp|both` owns ICMP handling. On Linux the INPUT rule `iptables -I INPUT -p icmp --icmp-type echo-request -j DROP` is required so the kernel does not answer instead of fastcp (AF_PACKET still captures the request). |
-| ICMP mode: Linux client sees extra ICMP replies | The local kernel may also reply to echo requests generated by the client if it loops back (e.g. local testing); fastcp rejects non-matching/corrupt replies cryptographically. On a real remote server the server-side DROP rule prevents kernel replies. |
-| Handshake works then stalls after ~128 KiB | Make sure you are running a current build (data packets ACK-only, window 64240, cumulative ACKs). The old PSH + small-window framing triggers a middlebox stall on some paths. |
-| Server doesn't see any packets | Wrong interface/adapter (`--dev`), missing raw-capture permission (`sudo`/Administrator), or on Windows a WinDivert load failure. Check `FASTCP_DEBUG=1` on the client and `journalctl -u fastcp -f` on the server. |
-| Low throughput inside Hysteria2 | Keep inner UDP packets ≤ 1400 B (QUIC/Hysteria2 PMTU enabled handles this when fastcp's cap is 1400 B). In mihomo use integer `up: 50`, `down: 120`–`140` (not `"50 Mbps"` strings and not hundreds of Mbps); do not disable PMTU unless needed. |
-| Throughput collapses to ~60 Mbps with large packets | Outer IPv4 packets near 1500 B exceed a 1492 B path MTU. Use the current build (1400 B payload cap → 1476 B outer); do not raise the payload cap to 1424 B. |
-| Hysteria2 dials time out with `up`/`down` set | mihomo expects integer Mbps values (`up: 50`, `down: 120`), not strings such as `"50 Mbps"`. |
-| Two clients behind the same NAT confuse sessions | Give each client a different `--sport` (or fixed `sport` in `fastcp.conf`). |
-| Windows client disconnects after ~45 s idle: `no inbound traffic for 45s, re-handshaking` | Fixed in **v0.2.3** on both client and server: keepalives are now encrypted zero-length data packets (not bare ACK-only packets, which some Windows firewall/WFP paths drop). Update the server too, since the server sends keepalives. If it still happens, run with `FASTCP_DEBUG=1`: `raw rx 1 packets` every ~2 s means keepalives arrive; no `raw rx` means Windows security software or the network path is dropping the inbound packets. |
-| Windows: `WinDivertOpen ... Administrator privileges required (error 5)` | Run `fastcp.exe` from an Administrator terminal. |
-| Windows: `cannot create WinDivert directory` / `cannot load embedded WinDivert.dll` | `%LOCALAPPDATA%` is not writable (locked-down profile/AV). Check permissions/antivirus; the files are extracted to `%LOCALAPPDATA%\fastcp\windivert-2.2.2\`. |
-| Windows: `ERROR_DRIVER_BLOCKED (1275)` / `invalid digital signature (577)` / `BFE disabled (1753)` | Blocked by security software/VM policy, driver signature enforcement, or the Base Filtering Engine service is disabled — enable BFE or allow the signed WinDivert driver. |
-| Windows: `adapter ... is ambiguous` | Use an explicit local IPv4 address (e.g. `dev = 192.168.1.50`) or a more specific adapter description from the printed list. |
-| Linux server: kernel sends RST / connection reset | Add the iptables DROP rule above; keep it in `ExecStartPre` of the systemd unit. |
-
----
-
-## Security Notes
-
-- **Pre-shared key model:** all security derives from the shared `--key`. Use a long random secret (e.g. `openssl rand -hex 24`). Whoever knows the key can use the tunnel; there is no per-user authentication or accounting.
-- **Cryptography:** AES-256-GCM provides confidentiality and integrity per datagram; counters prevent replay (1024-packet window) and are paired with BLAKE3 keyed ISNs for peer authentication. There is **no forward secrecy** (static PSK) — rotate the key if it leaks. ICMP mode uses the same AES-256-GCM data protection and a 2-way BLAKE3-keyed challenge handshake with domain-separated labels (`fastcp-icmp-*`); ICMP has no TCP-like ACK packets.
-- **Handshake material** excludes IPs and (since v0.1.2, handshake v2) **ports**, so cookies/ISNs and session keys are bound only to the PSK and handshake timestamps. This supports NAT and upstream source-port rewriting; servers still accept legacy v1 (port-bound) clients for backward compatibility, so upgrade all clients to v0.2.0 to get port-independent handshakes. The ICMP handshake binds only `(ts_c, ts_s, session_id)` and the PSK (no IP/id/seq), so NAT rewrites of ICMP id/seq do not break it; the server echoes observed id/seq for reply routing.
-- **ICMP visibility:** ICMP headers (type/code/id/seq) and packet sizes are visible to the network just like TCP headers; ICMP is not stealthier than fake-TCP. Use payload-level obfuscation (e.g. Hysteria2 Salamander) if DPI resistance is needed, and keep the kernel from generating its own echo replies on the server.
-- **Privileges:** raw packet I/O requires root/Administrator. Run fastcp on a dedicated host/VM or under a dedicated service account with only the needed capabilities where possible. Do not run untrusted code on a machine whose fastcp key or `/etc/systemd/system/fastcp.service` is readable.
-- **Traffic analysis:** fake TCP makes the flow look like TCP to simple filters, but it is not a guarantee of stealth against deep packet inspection. Use obfuscation at the tunneled protocol layer (e.g. Hysteria2 salamander) if needed.
-- **No reliability or congestion control:** fastcp forwards UDP datagrams without retransmission, duplication, or FEC; any loss on the outer path passes through to the inner flow, so use a reliable inner protocol (QUIC/Hysteria2/TCP) or tolerate loss. Under overload, kernel socket buffers still drop; the Linux build requests 1 MiB socket buffers with `SO_RCVBUFFORCE`/`SO_SNDBUFFORCE` (root/CAP_NET_ADMIN) so they are not silently clamped to small `net.core.rmem_max`/`wmem_max` defaults.
-
----
-
-## Limitations
-
-- IPv4 only; no IPv6 transport or inner-payload parsing (inner UDP payloads are treated as opaque bytes).
-- Inner UDP datagrams larger than **1400 B** are dropped on purpose to keep outer IPv4 packets ≤ 1476 B; configure inner protocols (e.g. Hysteria2 QUIC) to stay within that size.
-- One UDP target per server instance (`--target`), one fake-TCP port per server process, and one ICMP transport per server process. ICMP has no L4 ports / logical port parameter yet (the 2 reserved header bytes are kept zero for a future optional logical-port/ACL extension); server `--port` applies only to fake-TCP. Each client process uses one mode (`tcp` or `icmp`), not both simultaneously.
-- Linux server requires iptables/nftables rules to suppress kernel RSTs (fake-TCP) and kernel echo replies (ICMP mode); Windows requires Administrator (embedded WinDivert drops matching TCP packets and ICMP echo requests automatically; no Npcap); macOS requires root (`/dev/bpf*`).
-- Payload obfuscation is not implemented: experiments showed TLS-record-looking payloads did not change the path's sustained fake-TCP shaping (~110–113 Mbps). Hysteria2's Salamander obfuscation inside the tunnel is unaffected by this limit.
-- Windows backend (embedded WinDivert 2.2.2, MSVC static CRT since v0.2.2) is cross-compiled and not yet runtime-tested on a Windows host in the development environment.
-- No forward secrecy, per-client keys, or traffic shaping/QoS.
-- `fastcp` is a transport tunnel, not a full VPN; pair it with Hysteria2/WireGuard/etc. for encryption, authentication, and routing policy.
-
----
-
-## License
+## License and Third-Party Notices
 
 MIT — see [LICENSE](LICENSE).
 
 Copyright (c) 2027 Moein Porkamel
 
-### Third-Party Notices
+### Third-party notices
 
-- **WinDivert 2.2.2** (`WinDivert.dll`, `WinDivert64.sys`) — Copyright (c) Basil; dual-licensed under **LGPLv3 / GPLv2**. Unmodified official x64 binaries are stored in [`third_party/windivert/`](third_party/windivert/) (see `NOTICE.md`, `LICENSE`, `SHA256SUMS`), embedded into `fastcp.exe`, and extracted alongside the LGPL license to `%LOCALAPPDATA%\fastcp\windivert-2.2.2\`. Source code: <https://github.com/basil00/WinDivert>.
-- No Npcap/WinPcap code or binaries are included or required as of v0.2.0.
+- **WinDivert 2.2.2** (`WinDivert.dll`, `WinDivert64.sys`) — Copyright (c) Basil; dual-licensed under **LGPLv3 / GPLv2**. Unmodified official x64 binaries are stored in [`third_party/windivert/`](third_party/windivert/) (see `NOTICE.md`, `LICENSE`, `SHA256SUMS`), embedded into `fastcp.exe`, and extracted alongside the LGPL license to `%LOCALAPPDATA%\fastcp\windivert-2.2.2\`. Source: <https://github.com/basil00/WinDivert>.
+- No Npcap/WinPcap code or binaries are included or required.
