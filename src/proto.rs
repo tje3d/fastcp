@@ -231,6 +231,29 @@ fn nonzero_u32(h: &blake3::Hash) -> u32 {
     if x == 0 { 1 } else { x }
 }
 
+/// Port-independent handshake material (v2): safe across NAT/CPE source-port
+/// rewriting, which would otherwise make the server derive a different ISN/key
+/// than the client and silently drop legitimate handshakes.
+fn handshake_material_v2(label: &[u8], tsval_c: u32, tsval_s: u32) -> Vec<u8> {
+    let mut v = Vec::with_capacity(40);
+    v.extend_from_slice(b"fastcp-v2\0");
+    v.extend_from_slice(label);
+    v.push(0);
+    v.extend_from_slice(&tsval_c.to_be_bytes());
+    v.extend_from_slice(&tsval_s.to_be_bytes());
+    v
+}
+
+pub fn client_isn_v2(psk: &[u8; 32], tsval_c: u32) -> u32 {
+    let m = handshake_material_v2(b"syn", tsval_c, 0);
+    nonzero_u32(&blake3::keyed_hash(psk, &m))
+}
+
+pub fn server_isn_v2(psk: &[u8; 32], tsval_c: u32, tsval_s: u32) -> u32 {
+    let m = handshake_material_v2(b"synack", tsval_c, tsval_s);
+    nonzero_u32(&blake3::keyed_hash(psk, &m))
+}
+
 pub fn client_isn(psk: &[u8; 32], tsval_c: u32, cport: u16, sport: u16) -> u32 {
     let m = handshake_material(b"syn", tsval_c, 0, cport, sport);
     nonzero_u32(&blake3::keyed_hash(psk, &m))
@@ -248,6 +271,20 @@ pub struct KeyMaterial {
 
 pub fn derive_key_material(psk: &[u8; 32], tsval_c: u32, tsval_s: u32, cport: u16, sport: u16) -> KeyMaterial {
     let m = handshake_material(b"keys", tsval_c, tsval_s, cport, sport);
+    let mut c2s_in = Vec::with_capacity(m.len() + 3);
+    c2s_in.extend_from_slice(b"c2s");
+    c2s_in.extend_from_slice(&m);
+    let mut s2c_in = Vec::with_capacity(m.len() + 3);
+    s2c_in.extend_from_slice(b"s2c");
+    s2c_in.extend_from_slice(&m);
+    KeyMaterial {
+        c2s: *blake3::keyed_hash(psk, &c2s_in).as_bytes(),
+        s2c: *blake3::keyed_hash(psk, &s2c_in).as_bytes(),
+    }
+}
+
+pub fn derive_key_material_v2(psk: &[u8; 32], tsval_c: u32, tsval_s: u32) -> KeyMaterial {
+    let m = handshake_material_v2(b"keys", tsval_c, tsval_s);
     let mut c2s_in = Vec::with_capacity(m.len() + 3);
     c2s_in.extend_from_slice(b"c2s");
     c2s_in.extend_from_slice(&m);
@@ -435,6 +472,20 @@ mod tests {
         bad[0] ^= 1;
         assert!(open_in_place(&c, 5, &mut bad[..n]).is_none());
         assert!(open_in_place(&c, 6, &mut buf[..n]).is_none());
+    }
+
+    #[test]
+    fn handshake_v2_port_independent() {
+        let psk = derive_psk_key("secret");
+        let (ts_c, ts_s) = (0x11223344, 0x55667788);
+        let ic = client_isn_v2(&psk, ts_c);
+        assert_eq!(ic, client_isn_v2(&psk, ts_c));
+        let is = server_isn_v2(&psk, ts_c, ts_s);
+        assert_eq!(is, server_isn_v2(&psk, ts_c, ts_s));
+        assert_ne!(ic, client_isn(&psk, ts_c, 40000, 8080));
+        let km = derive_key_material_v2(&psk, ts_c, ts_s);
+        assert_eq!(km.c2s, derive_key_material_v2(&psk, ts_c, ts_s).c2s);
+        assert_ne!(km.c2s, derive_key_material(&psk, ts_c, ts_s, 40000, 8080).c2s);
     }
 
     #[test]

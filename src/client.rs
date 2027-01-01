@@ -38,7 +38,7 @@ struct Conn {
 impl Conn {
     fn new(sport: u16, psk: &[u8; 32], _local_ip: Ipv4Addr, remote: SocketAddrV4, now: Instant) -> Self {
         let tsval_base = random_u32();
-        let isn_c = client_isn(psk, tsval_base, sport, remote.port());
+        let isn_c = client_isn_v2(psk, tsval_base);
         Conn {
             sport,
             tsval_base,
@@ -269,12 +269,12 @@ pub fn run(cfg: ClientCfg) -> io::Result<()> {
                             if dbg { eprintln!("[debug] tsecr mismatch got {:?} want {:?}", p.tsecr, Some(conn.tsval_base)); }
                             return;
                         }
-                        let expect = server_isn(&psk, conn.tsval_base, tsval_s, conn.sport, remote.port());
+                        let expect = server_isn_v2(&psk, conn.tsval_base, tsval_s);
                         if p.seq != expect {
                             if dbg { eprintln!("[debug] server_isn mismatch got {} want {}", p.seq, expect); }
                             return;
                         }
-                        let km = derive_key_material(&psk, conn.tsval_base, tsval_s, conn.sport, remote.port());
+                        let km = derive_key_material_v2(&psk, conn.tsval_base, tsval_s);
                         conn.c2s = Some(make_cipher(&km.c2s));
                         conn.s2c = Some(make_cipher(&km.s2c));
                         conn.tx_seq = conn.isn_c.wrapping_add(1);

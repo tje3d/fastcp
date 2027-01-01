@@ -217,13 +217,25 @@ pub fn run(cfg: ServerCfg) -> io::Result<()> {
                         Some(v) => v,
                         None => return,
                     };
-                    let expect = client_isn(psk_ref, tsval_c, p.sport, port);
-                    if p.seq != expect {
+                    let legacy = if p.seq == client_isn_v2(psk_ref, tsval_c) {
+                        false
+                    } else if p.seq == client_isn(psk_ref, tsval_c, p.sport, port) {
+                        true
+                    } else {
                         return;
-                    }
+                    };
                     let tsval_s = random_u32();
-                    let isn_s = server_isn(psk_ref, tsval_c, tsval_s, p.sport, port);
-                    let km = derive_key_material(psk_ref, tsval_c, tsval_s, p.sport, port);
+                    let (isn_s, km) = if legacy {
+                        (
+                            server_isn(psk_ref, tsval_c, tsval_s, p.sport, port),
+                            derive_key_material(psk_ref, tsval_c, tsval_s, p.sport, port),
+                        )
+                    } else {
+                        (
+                            server_isn_v2(psk_ref, tsval_c, tsval_s),
+                            derive_key_material_v2(psk_ref, tsval_c, tsval_s),
+                        )
+                    };
                     let udp = match UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)) {
                         Ok(u) => u,
                         Err(_) => return,

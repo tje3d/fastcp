@@ -130,7 +130,7 @@ client                                   server
 ```
 
 - `psk = BLAKE3(secret)`.
-- Handshake material includes both timestamps and both ports, **not IP addresses** (so NAT works).
+- Handshake material includes both timestamps only (v2, since 0.1.2), **not IP addresses or ports** — so NAT works and NAT/CPE source-port rewriting no longer breaks ISNs or key derivation. The server still accepts legacy v0.1.x handshakes that bind ports.
 - Session keys `c2s` and `s2c` are derived with keyed BLAKE3 from the same transcript (`"keys"` label).
 - The client retransmits SYN every 300 ms (up to 20 attempts) and re-handshakes after 45 s without inbound traffic.
 
@@ -512,6 +512,8 @@ Other UDP VPNs work the same way: point their client-side server address at fast
 
 The tested path gives a fake-TCP flow a short burst (~150–200 Mbps for ~2 s at 1400–1408 B payload), then settles to **~110–113 Mbps** sustained. Larger outer packets (≥1492 B) fall off a cliff (~62 Mbps). A lab experiment that replaced the download payload with TLS-application-data-style records (`17 03 03 ...`) produced the same sustained 112 Mbps, and a pattern payload produced 110 Mbps, so this shaping is not simple payload-signature filtering; obfuscating the payload alone does not remove it. Real TCP (Snell direct, 337–340 Mbps) and real UDP (Hysteria2 direct, up to ~460 Mbps) are not subject to this fake-TCP shaping.
 
+**Multi-flow test:** two concurrent fastcp flows from the same client (after fixing NAT source-port rewriting with the port-independent v2 handshake) each received ~83 Mbps for the first 2 s and then ~54 Mbps each — **~107 Mbps total sustained**, essentially identical to the single-flow ~110–113 Mbps ceiling. The shaping on this path is aggregate (shared across concurrent flows), so adding flows does not increase throughput; it only adds reordering/CPU overhead. Upload remains limited by the line's ~60–80 Mbps upload capacity.
+
 ### Why udp2raw was the bottleneck
 
 1. **Single-core CPU saturation** — on the same server, `udp2raw` consumed 99–110% of one core during raw downloads and the Mac client hit ~116% CPU during uploads: per-packet raw sockets, software AES-CBC + HMAC-SHA1, extra copies, and limited batching.
@@ -566,13 +568,13 @@ Output: `target/x86_64-pc-windows-gnu/release/fastcp.exe`.
 
 ### Release artifacts
 
-Version `v0.1.1` artifacts attached to the GitHub Release:
+Version `v0.1.2` artifacts attached to the GitHub Release:
 
 | Asset | Contents |
 |---|---|
-| `fastcp-v0.1.1-linux-x86_64` / `.tar.gz` | Linux binary (+ `fastcp.conf.example`, docs) |
-| `fastcp-v0.1.1-macos-arm64` / `.tar.gz` | macOS arm64 binary (+ docs) |
-| `fastcp-v0.1.1-windows-x86_64.exe` / `.zip` | Windows binary (`fastcp.exe` + `fastcp.conf.example`) |
+| `fastcp-v0.1.2-linux-x86_64` / `.tar.gz` | Linux binary (+ `fastcp.conf.example`, docs) |
+| `fastcp-v0.1.2-macos-arm64` / `.tar.gz` | macOS arm64 binary (+ docs) |
+| `fastcp-v0.1.2-windows-x86_64.exe` / `.zip` | Windows binary (`fastcp.exe` + `fastcp.conf.example`) |
 | `SHA256SUMS` | SHA-256 checksums for all assets |
 
 ---
