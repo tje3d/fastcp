@@ -207,18 +207,19 @@ fn queue_data(
 
 pub fn run(cfg: ClientCfg) -> io::Result<()> {
     let psk = derive_psk_key(&cfg.key);
-    let local_ip = local_ipv4(&cfg.dev)?;
     let remote = cfg.remote;
     let remote_ip = *remote.ip();
+    let dev = crate::raw::resolve_device(&cfg.dev, Some(remote_ip))?;
+    let local_ip = local_ipv4(&dev)?;
     let sport = cfg
         .sport
         .unwrap_or_else(|| 20000 + (random_u32() % 40000) as u16);
-    let mut raw = RawSocket::open(&cfg.dev, RxFilter::Client { sport: remote.port(), dport: sport })?;
+    let mut raw = RawSocket::open(&dev, RxFilter::Client { sport: remote.port(), dport: sport })?;
     let mut udp = LocalUdp::bind(cfg.local)?;
     let dbg = crate::raw::debug_enabled();
     println!(
         "[fastcp client] local ip {} dev {} fake-tcp sport {} -> {} ; local udp {}",
-        local_ip, cfg.dev, sport, remote, cfg.local
+        local_ip, dev, sport, remote, cfg.local
     );
 
     let now = Instant::now();

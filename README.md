@@ -162,9 +162,9 @@ client                                   server
 
    | Platform | Release asset |
    |---|---|
-   | Linux x86_64 | `fastcp-v0.2.5-linux-x86_64.tar.gz` (or raw binary) |
-   | macOS arm64 | `fastcp-v0.2.5-macos-arm64.tar.gz` (or raw binary) |
-   | Windows x86_64 | `fastcp-v0.2.5-windows-x86_64.zip` (contains `fastcp.exe`, `fastcp.conf.example`, WinDivert license/notice) |
+   | Linux x86_64 | `fastcp-v0.2.6-linux-x86_64.tar.gz` (or raw binary) |
+   | macOS arm64 | `fastcp-v0.2.6-macos-arm64.tar.gz` (or raw binary) |
+   | Windows x86_64 | `fastcp-v0.2.6-windows-x86_64.zip` (contains `fastcp.exe`, `fastcp.conf.example`, WinDivert license/notice) |
 
 2. On the **server** (Linux VPS, root), run fastcp pointing at your local UDP service (for example Hysteria2 on `127.0.0.1:8443`).
 3. On the **client**, put `fastcp.conf` next to the executable with the same secret and the server address, then run `fastcp client`.
@@ -267,7 +267,7 @@ fastcp server --dev IFACE --key SECRET [--port 8080] [--target 127.0.0.1:8443] [
 
 | Flag | Default | Description |
 |---|---|---|
-| `--dev IFACE` | *required* | Network interface for raw RX/TX, e.g. `eth0`. |
+| `--dev IFACE` | `auto` | Interface for raw RX/TX (`eth0`, `en5`), a local IPv4 address, or `auto` (Linux/macOS: interface routed to the server; server: default-route interface; Windows: first adapter with a default gateway). |
 | `--key SECRET`, `-k` | *required* | Pre-shared secret (use a long random value). |
 | `--port PORT` | `8080` | Fake-TCP destination port (TCP). |
 | `--target IP:PORT` | `127.0.0.1:8443` | Local UDP target to forward decrypted payloads to. |
@@ -285,7 +285,7 @@ fastcp client --dev IFACE --key SECRET --remote SERVER_IP:PORT [--local 127.0.0.
 
 | Flag | Default | Description |
 |---|---|---|
-| `--dev IFACE` | *required* (or `fastcp.conf`) | Interface (Linux/macOS). On Windows: `auto`, an adapter description/name substring (e.g. `Wi-Fi`, `Realtek`), or a local IPv4 address. |
+| `--dev IFACE` | `auto` | Interface (Linux/macOS), local IPv4 address, or `auto` (default: interface routed to the server). On Windows: `auto`, an adapter description/name substring (e.g. `Wi-Fi`, `Realtek`), or a local IPv4 address. |
 | `--key SECRET`, `-k` | *required* (or `fastcp.conf`) | Must match the server key. |
 | `--remote IP:PORT` | *required* (or `fastcp.conf`) | Server IPv4 address and fake-TCP port. |
 | `--local IP:PORT` | `127.0.0.1:18444` | Local UDP address fastcp listens on for applications. |
@@ -308,7 +308,7 @@ Example `fastcp.conf` (also shipped as `fastcp.conf.example`):
 # Place next to fastcp / fastcp.exe
 key = change-me-to-a-strong-secret
 remote = 203.0.113.10:8080
-dev = Ethernet          # Linux/macOS interface; on Windows use auto / adapter substring / local IPv4
+dev = auto              # Linux/macOS: auto / interface / local IPv4; Windows: auto / adapter substring / local IPv4
 local = 127.0.0.1:18444
 sport = 24680
 stats = true
@@ -320,7 +320,7 @@ stats = true
   | Key | Aliases | Value |
   |---|---|---|
   | `key` | `psk`, `secret` | Pre-shared secret (same as server `--key`). |
-  | `dev` | `device`, `iface` | Interface name (Linux/macOS). On Windows: `auto`, adapter description/name substring, or a local IPv4 address. |
+  | `dev` | `device`, `iface` | Optional, default `auto`. Linux/macOS: `auto` (interface routed to the server), interface name (`en5`/`eth0`), or local IPv4 address. Windows: `auto`, adapter description/name substring, or a local IPv4 address. |
   | `remote` | `server` | `IPV4:PORT` of the fastcp server. |
   | `local` | `listen` | Local UDP listen address, default `127.0.0.1:18444`. |
   | `sport` | — | Optional fixed fake-TCP source port. |
@@ -332,7 +332,7 @@ stats = true
 
 > **Windows backend (v0.2.0+):** embedded WinDivert 2.2.2 — **no Npcap/WinPcap or separate installer is required**. Since v0.2.1 the exe embeds a `requireAdministrator` manifest (UAC prompt on launch) and, when double-clicked with `fastcp.conf` beside it, starts directly in client mode. The signed `WinDivert.dll` and `WinDivert64.sys` are built into `fastcp.exe` and extracted on first run to `%LOCALAPPDATA%\fastcp\windivert-2.2.2\` (with the LGPL license file). `WinDivertOpen()` installs/loads the driver automatically. **Administrator is required**; until v0.2.0 Windows support used Npcap, which is no longer used.
 
-1. Download `fastcp-v0.2.5-windows-x86_64.zip` from [Releases](https://github.com/tje3d/fastcp/releases/latest) and extract it. You get:
+1. Download `fastcp-v0.2.6-windows-x86_64.zip` from [Releases](https://github.com/tje3d/fastcp/releases/latest) and extract it. You get:
    - `fastcp.exe` (embedded WinDivert 2.2.2, x64)
    - `fastcp.conf.example`
    - `LICENSE`, `LICENSE-WinDivert.txt`, `NOTICE-WinDivert.md`
@@ -377,7 +377,7 @@ stats = true
 
 4. **No firewall rule or Npcap is needed.** WinDivert intercepts and drops the inbound fake-TCP packets before the Windows TCP stack, so Windows never answers with RSTs. Windows Firewall must still allow the chosen fake-TCP port through the network path if outbound/inbound filtering is enforced at the edge (the packets are injected at the network layer).
 
-> **Status note:** the Windows backend is cross-compiled with **MSVC (`x86_64-pc-windows-msvc`, static CRT)** using `cargo-xwin` + `clang-cl`/`llvm-lib`/`llvm-windres` + `lld-link` (see [Cross-compile for Windows x86_64 with MSVC](#cross-compile-for-windows-x86_64-with-msvc-from-macoslinux)). The resulting PE imports only `KERNEL32.dll`, `WS2_32.dll`, `bcryptprimitives.dll`, `ntdll.dll` and `api-ms-win-core-synch-l1-2-0.dll` (no `VCRUNTIME140.dll`, no UCRT `api-ms-win-crt-*`, no `wpcap.dll`). It has not yet been runtime-tested on a physical Windows machine in the development environment. **v0.2.3** makes idle keepalives encrypted zero-length data packets (not bare ACK-only), addressing the Windows-only `no inbound traffic for 45s, re-handshaking` idle disconnects reported on v0.2.x. **v0.2.4** makes the Windows wait event-driven (`WaitForMultipleObjects` on the WinDivert RX event plus WSA events for local UDP sockets), removing the ~10 ms latency penalty caused by 2 ms `WSAPoll` timeouts being quantized to the default ~15.6 ms Windows timer tick. **v0.2.5** enables ARMv8 crypto on macOS arm64, encrypts/decrypts in place without per-packet copies, pools the WinDivert RX queue, and tunes socket/BPF/WinDivert buffers for lower worst-case latency. WinDivert (2.2.2) itself is a mature, signed WFP driver, but if something does not work, run with `FASTCP_DEBUG=1` (`$env:FASTCP_DEBUG=1`) and open an issue with the output. `FASTCP_DEBUG=1` prints the extraction directory, filters, and WinDivert errors. On first run the driver service `WinDivert` is installed automatically; to remove it: `sc.exe stop WinDivert` then `sc.exe delete WinDivert` (or delete the extracted files and reboot).
+> **Status note:** the Windows backend is cross-compiled with **MSVC (`x86_64-pc-windows-msvc`, static CRT)** using `cargo-xwin` + `clang-cl`/`llvm-lib`/`llvm-windres` + `lld-link` (see [Cross-compile for Windows x86_64 with MSVC](#cross-compile-for-windows-x86_64-with-msvc-from-macoslinux)). The resulting PE imports only `KERNEL32.dll`, `WS2_32.dll`, `bcryptprimitives.dll`, `ntdll.dll` and `api-ms-win-core-synch-l1-2-0.dll` (no `VCRUNTIME140.dll`, no UCRT `api-ms-win-crt-*`, no `wpcap.dll`). It has not yet been runtime-tested on a physical Windows machine in the development environment. **v0.2.3** makes idle keepalives encrypted zero-length data packets (not bare ACK-only), addressing the Windows-only `no inbound traffic for 45s, re-handshaking` idle disconnects reported on v0.2.x. **v0.2.4** makes the Windows wait event-driven (`WaitForMultipleObjects` on the WinDivert RX event plus WSA events for local UDP sockets), removing the ~10 ms latency penalty caused by 2 ms `WSAPoll` timeouts being quantized to the default ~15.6 ms Windows timer tick. **v0.2.5** enables ARMv8 crypto on macOS arm64, encrypts/decrypts in place without per-packet copies, pools the WinDivert RX queue, and tunes socket/BPF/WinDivert buffers for lower worst-case latency. **v0.2.6** makes `dev = auto` (the default when `dev`/`--dev` is omitted) work on Linux and macOS too: clients auto-select the interface routed to the server, servers use the default-route interface, and interface names or local IPv4 addresses remain supported. WinDivert (2.2.2) itself is a mature, signed WFP driver, but if something does not work, run with `FASTCP_DEBUG=1` (`$env:FASTCP_DEBUG=1`) and open an issue with the output. `FASTCP_DEBUG=1` prints the extraction directory, filters, and WinDivert errors. On first run the driver service `WinDivert` is installed automatically; to remove it: `sc.exe stop WinDivert` then `sc.exe delete WinDivert` (or delete the extracted files and reboot).
 
 ### Client on macOS
 
@@ -386,14 +386,14 @@ stats = true
 route get default | awk '/interface:/{print $2}'
 
 sudo ./fastcp client \
-  --dev en5 \
+  --dev auto \
   --key 'YOUR_SECRET_FROM_THE_SERVER' \
   --remote 203.0.113.10:8080 \
   --local 127.0.0.1:18444 \
   --stats
 ```
 
-Or put the values into `fastcp.conf` next to the binary (`dev = en5`) and run:
+Or put the values into `fastcp.conf` next to the binary (`dev = auto`, or omit `dev`) and run:
 
 ```bash
 sudo ./fastcp client
@@ -417,7 +417,7 @@ sudo ./fastcp client \
   --stats
 ```
 
-Or use `fastcp.conf` next to the binary (`dev = eth0`) and run `sudo ./fastcp client`. Root/CAP_NET_RAW is required.
+Or use `fastcp.conf` next to the binary (`dev = auto`, or omit `dev`) and run `sudo ./fastcp client`. Root/CAP_NET_RAW is required.
 
 ---
 
@@ -463,7 +463,7 @@ fastcp server --dev eth0 --key 'FASTCP_SECRET' --port 8080 --target 127.0.0.1:84
 ```ini
 key = FASTCP_SECRET
 remote = 203.0.113.10:8080
-dev = Ethernet          # Linux/macOS interface; on Windows use auto / adapter substring / IPv4
+dev = auto              # Linux/macOS: auto / interface / IPv4; Windows: auto / adapter substring / IPv4
 local = 127.0.0.1:8443  # Hysteria2 client will connect here
 stats = true
 ```
@@ -575,7 +575,7 @@ The official Windows release is built with the **MSVC** toolchain (`x86_64-pc-wi
 ./scripts/build-windows.sh
 ```
 
-The script installs `cargo-xwin` and the `x86_64-pc-windows-msvc` target if missing, then runs `cargo xwin build --release --locked --target x86_64-pc-windows-msvc` with `RUSTFLAGS="-C target-feature=+crt-static -C link-arg=/ignore:4099"` and packages `dist/fastcp-v0.2.5-windows-x86_64.exe` + `.zip`.
+The script installs `cargo-xwin` and the `x86_64-pc-windows-msvc` target if missing, then runs `cargo xwin build --release --locked --target x86_64-pc-windows-msvc` with `RUSTFLAGS="-C target-feature=+crt-static -C link-arg=/ignore:4099"` and packages `dist/fastcp-v0.2.6-windows-x86_64.exe` + `.zip`.
 
 Requirements:
 - `rustup` + `cargo-xwin` (the script installs `cargo-xwin` if missing).
@@ -602,13 +602,13 @@ Output: `target/x86_64-pc-windows-gnu/release/fastcp.exe`.
 
 ### Release artifacts
 
-Version `v0.2.5` artifacts attached to the GitHub Release:
+Version `v0.2.6` artifacts attached to the GitHub Release:
 
 | Asset | Contents |
 |---|---|
-| `fastcp-v0.2.5-linux-x86_64` / `.tar.gz` | Linux binary (+ `fastcp.conf.example`, docs) |
-| `fastcp-v0.2.5-macos-arm64` / `.tar.gz` | macOS arm64 binary (+ docs) |
-| `fastcp-v0.2.5-windows-x86_64.exe` / `.zip` | MSVC static-CRT Windows binary (`fastcp.exe` with embedded WinDivert 2.2.2 + `fastcp.conf.example` + licenses/notices) |
+| `fastcp-v0.2.6-linux-x86_64` / `.tar.gz` | Linux binary (+ `fastcp.conf.example`, docs) |
+| `fastcp-v0.2.6-macos-arm64` / `.tar.gz` | macOS arm64 binary (+ docs) |
+| `fastcp-v0.2.6-windows-x86_64.exe` / `.zip` | MSVC static-CRT Windows binary (`fastcp.exe` with embedded WinDivert 2.2.2 + `fastcp.conf.example` + licenses/notices) |
 | `SHA256SUMS` | SHA-256 checksums for all assets |
 
 ---
@@ -617,7 +617,7 @@ Version `v0.2.5` artifacts attached to the GitHub Release:
 
 | Symptom | Likely cause / fix |
 |---|---|
-| Client prints `no IPv4 address on <dev>` / `no IPv4 adapter matches` | Wrong interface/adapter selector. On Linux: `ip route get SERVER_IP`; macOS: `route get default`; Windows: use `dev = auto`, an adapter description substring (`Wi-Fi`, `Ethernet`, `Realtek`), or an explicit local IPv4 address from the printed adapter list. |
+| Client prints `no IPv4 address on <dev>` / `no IPv4 adapter matches` / `could not auto-detect` | Wrong interface/adapter selector. Leave `dev = auto` (default) to pick the interface routed to the server; otherwise use an explicit interface (`en5`/`eth0`), a local IPv4 address, or on Windows an adapter description substring (`Wi-Fi`, `Ethernet`, `Realtek`). |
 | Nothing works, no handshake | Server firewall/security group must allow **TCP `<port>`** (e.g. 8080). Check `iptables -I INPUT -p tcp --dport 8080 -j DROP` (or equivalent nftables rule) exists on the server; without it the kernel sends RSTs. |
 | Handshake works then stalls after ~128 KiB | Make sure you are running a current build (data packets ACK-only, window 64240, cumulative ACKs). The old PSH + small-window framing triggers a middlebox stall on some paths. |
 | Server doesn't see any packets | Wrong interface/adapter (`--dev`), missing raw-capture permission (`sudo`/Administrator), or on Windows a WinDivert load failure. Check `FASTCP_DEBUG=1` on the client and `journalctl -u fastcp -f` on the server. |

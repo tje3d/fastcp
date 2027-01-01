@@ -11,13 +11,18 @@ fn usage() -> ! {
     eprintln!(
         "fastcp - UDP-over-fake-TCP tunnel (Rust)\n\
          \n\
-         Server:\n  fastcp server --dev eth0 --key SECRET [--port 8080] [--target 127.0.0.1:8443] [--stats]\n\
+         Server:\n  fastcp server [--dev auto|IFACE] --key SECRET [--port 8080] [--target 127.0.0.1:8443] [--stats]\n\
          \n\
-         Client:\n  fastcp client --dev en5 --key SECRET --remote 203.0.113.10:8080 [--local 127.0.0.1:18444] [--sport N] [--stats]\n\
+         Client:\n  fastcp client [--dev auto|IFACE] --key SECRET --remote 203.0.113.10:8080 [--local 127.0.0.1:18444] [--sport N] [--stats]\n\
          \n\
          Client config file: if a file named fastcp.conf exists next to the fastcp executable,\n\
          client mode reads it first (CLI flags override). Format (one per line, # comments):\n\
-           key = SECRET\n  remote = 203.0.113.10:8080\n  dev = en5\n  local = 127.0.0.1:18444\n  sport = 24680\n  stats = true\n\
+           key = SECRET\n  remote = 203.0.113.10:8080\n  dev = auto\n  local = 127.0.0.1:18444\n  sport = 24680\n  stats = true\n\
+         \n\
+         --dev defaults to \"auto\": on Linux/macOS the interface routed to the server is used\n\
+         (server: default-route interface); on Windows the first adapter with a default gateway.\n\
+         Linux/macOS also accept an interface name (eth0/en5) or a local IPv4 address; Windows\n\
+         accepts an adapter description/name substring (e.g. \"Ethernet\", \"Wi-Fi\", \"Realtek\").\n\
          \n\
          Both sides need CAP_NET_RAW/root (Administrator on Windows). On Linux, add\n\
          iptables -I INPUT -p tcp --dport PORT -j DROP on the server (and --sport PORT on a Linux\n\
@@ -25,8 +30,7 @@ fn usage() -> ! {
          Windows uses embedded WinDivert 2.2.2 (auto-extracted, no Npcap/installer needed; Windows\n\
          TCP RSTs are dropped by WinDivert automatically). The exe carries a requireAdministrator\n\
          manifest (UAC prompt on launch); launching it with no arguments uses client mode when\n\
-         fastcp.conf sits next to it. --dev on Windows can be \"auto\", an adapter\n\
-         description/name substring (e.g. \"Ethernet\", \"Wi-Fi\", \"Realtek\"), or a local IPv4 address."
+         fastcp.conf sits next to it."
     );
     exit(2);
 }
@@ -195,10 +199,7 @@ fn main() {
         eprintln!("--key is required");
         exit(2);
     });
-    let dev = dev.unwrap_or_else(|| {
-        eprintln!("--dev is required");
-        exit(2);
-    });
+    let dev = dev.unwrap_or_else(|| "auto".to_string());
 
     let res = match mode {
         "server" => {

@@ -134,6 +134,165 @@ pub fn local_ipv4(iface: &str) -> io::Result<Ipv4Addr> {
     imp::local_ipv4(iface)
 }
 
+/// Resolve the interface selector for Linux/macOS.
+///
+/// Accepts an explicit interface name (returned unchanged), a local IPv4
+/// address (mapped to its interface), or empty/`auto`. For `auto` the client
+/// asks the kernel which local address would be used to reach `remote` and
+/// maps that address to its interface; the server (no remote) uses the default
+/// route interface. Tunnels/loopback are skipped for auto-detection because the
+/// raw backends expect Ethernet-framed traffic on a physical interface.
+#[cfg(not(windows))]
+pub fn resolve_device(dev: &str, remote: Option<Ipv4Addr>) -> io::Result<String> {
+    let want = dev.trim();
+    if !want.is_empty() && !want.eq_ignore_ascii_case("auto") {
+        if let Ok(ip) = want.parse::<Ipv4Addr>() {
+            let addrs = getifaddrs_ipv4()?;
+            return addrs
+                .into_iter()
+                .find(|(_, a, _)| *a == ip)
+                .map(|(name, _, _)| name)
+                .ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::NotFound,
+                        format!("no network interface has local IPv4 {}", ip),
+                    )
+                });
+        }
+        return Ok(want.to_string());
+    }
+
+    let addrs = getifaddrs_ipv4()?;
+    if let Some(remote_ip) = remote {
+        if let Ok(local_ip) = local_ip_for_route(remote_ip) {
+            if let Some((name, _, flags)) = addrs.iter().find(|(_, a, _)| *a == local_ip) {
+                if is_physical_iface(*flags) {
+                    return Ok(name.clone());
+                }
+            }
+        }
+    }
+    if let Some(name) = default_route_iface() {
+        match addrs.iter().find(|(n, _, _)| *n == name) {
+            Some((_, _, flags)) if is_physical_iface(*flags) => return Ok(name),
+            None => return Ok(name),
+            _ => {}
+        }
+    }
+    if let Some((name, _, _)) = addrs
+        .iter()
+        .find(|(_, ip, flags)| is_physical_iface(*flags) && !ip.is_loopback() && !ip.is_unspecified())
+    {
+        return Ok(name.clone());
+    }
+    let candidates = addrs
+        .iter()
+        .map(|(n, ip, _)| format!("{} ({})", n, ip))
+        .collect::<Vec<_>>()
+        .join(", ");
+    Err(io::Error::new(
+        io::ErrorKind::NotFound,
+        format!(
+            "could not auto-detect an IPv4 network interface (candidates: {}); pass --dev <iface>",
+            candidates
+        ),
+    ))
+}
+
+#[cfg(windows)]
+pub fn resolve_device(dev: &str, _remote: Option<Ipv4Addr>) -> io::Result<String> {
+    Ok(dev.to_string())
+}
+
+#[cfg(not(windows))]
+fn local_ip_for_route(remote: Ipv4Addr) -> io::Result<Ipv4Addr> {
+    let sock = std::net::UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0))?;
+    // UDP connect sends nothing; it only makes the kernel pick the route/local IP.
+    sock.connect((remote, 9))?;
+    match sock.local_addr()? {
+        std::net::SocketAddr::V4(a) if !a.ip().is_unspecified() => Ok(*a.ip()),
+        _ => Err(io::Error::new(io::ErrorKind::NotFound, "no route to remote")),
+    }
+}
+
+#[cfg(not(windows))]
+fn getifaddrs_ipv4() -> io::Result<Vec<(String, Ipv4Addr, u32)>> {
+    unsafe {
+        let mut ifap: *mut libc::ifaddrs = std::ptr::null_mut();
+        if libc::getifaddrs(&mut ifap) != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let mut out = Vec::new();
+        let mut cur = ifap;
+        while !cur.is_null() {
+            let ifa = &*cur;
+            if !ifa.ifa_addr.is_null() && (*ifa.ifa_addr).sa_family as i32 == libc::AF_INET {
+                let sin = &*(ifa.ifa_addr as *const libc::sockaddr_in);
+                let ip = Ipv4Addr::from(sin.sin_addr.s_addr.to_ne_bytes());
+                let name = std::ffi::CStr::from_ptr(ifa.ifa_name).to_string_lossy().into_owned();
+                out.push((name, ip, ifa.ifa_flags as u32));
+            }
+            cur = ifa.ifa_next;
+        }
+        libc::freeifaddrs(ifap);
+        Ok(out)
+    }
+}
+
+#[cfg(not(windows))]
+fn is_physical_iface(flags: u32) -> bool {
+    let need = (libc::IFF_UP | libc::IFF_RUNNING) as u32;
+    let exclude = (libc::IFF_LOOPBACK | libc::IFF_POINTOPOINT) as u32;
+    (flags & need) == need && (flags & exclude) == 0
+}
+
+#[cfg(all(not(windows), target_os = "linux"))]
+fn default_route_iface() -> Option<String> {
+    let text = std::fs::read_to_string("/proc/net/route").ok()?;
+    let mut best: Option<(u32, String)> = None;
+    for line in text.lines().skip(1) {
+        let cols: Vec<&str> = line.split_whitespace().collect();
+        if cols.len() < 8 || cols[1] != "00000000" || cols[7] != "00000000" {
+            continue;
+        }
+        let flags = u32::from_str_radix(cols[3], 16).unwrap_or(0);
+        if flags & 0x1 == 0 {
+            continue; // RTF_UP
+        }
+        let metric = cols[6].parse::<u32>().unwrap_or(0);
+        if best.as_ref().map_or(true, |(m, _)| metric < *m) {
+            best = Some((metric, cols[0].to_string()));
+        }
+    }
+    best.map(|(_, name)| name)
+}
+
+#[cfg(all(not(windows), target_os = "macos"))]
+fn default_route_iface() -> Option<String> {
+    let out = std::process::Command::new("/sbin/route")
+        .args(["-n", "get", "default"])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    for line in text.lines() {
+        if let Some((k, v)) = line.split_once(':') {
+            if k.trim() == "interface" && !v.trim().is_empty() {
+                return Some(v.trim().to_string());
+            }
+        }
+    }
+    None
+}
+
+#[cfg(all(not(windows), not(any(target_os = "linux", target_os = "macos"))))]
+fn default_route_iface() -> Option<String> {
+    None
+}
+
+
 /// Increase kernel send/receive buffers on a UDP socket (Windows backend).
 #[cfg(windows)]
 pub fn tune_udp(udp: &std::net::UdpSocket, size: i32) {

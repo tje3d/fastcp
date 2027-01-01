@@ -113,8 +113,9 @@ fn queue_data(
 
 pub fn run(cfg: ServerCfg) -> io::Result<()> {
     let psk = derive_psk_key(&cfg.key);
-    let local_ip = local_ipv4(&cfg.dev)?;
-    let mut raw = RawSocket::open(&cfg.dev, RxFilter::Server { dport: cfg.port })?;
+    let dev = crate::raw::resolve_device(&cfg.dev, None)?;
+    let local_ip = local_ipv4(&dev)?;
+    let mut raw = RawSocket::open(&dev, RxFilter::Server { dport: cfg.port })?;
     let mut batch = TxBatch::new();
     let mut sessions: HashMap<u64, Session> = HashMap::new();
     #[cfg(not(windows))]
@@ -124,7 +125,7 @@ pub fn run(cfg: ServerCfg) -> io::Result<()> {
     let mut ready_keys: Vec<u64> = Vec::with_capacity(64);
     println!(
         "[fastcp server] {} (dev {}) fake-tcp port {} -> target {}",
-        local_ip, cfg.dev, cfg.port, cfg.target
+        local_ip, dev, cfg.port, cfg.target
     );
     #[cfg(not(windows))]
     println!("[fastcp server] NOTE: block kernel TCP RSTs for this port, e.g. iptables -I INPUT -p tcp --dport {} -j DROP", cfg.port);
