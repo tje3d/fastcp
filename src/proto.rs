@@ -1,4 +1,4 @@
-// fastcp wire protocol: UDP datagrams tunnelled inside fake IPv4/TCP packets.
+// fastcp wire protocol: UDP datagrams tunnelled in fake IPv4/TCP or ICMP packets.
 use aes_gcm::aead::{AeadInPlace, KeyInit};
 use aes_gcm::{Aes256Gcm, Nonce, Tag};
 use std::net::Ipv4Addr;
@@ -11,19 +11,13 @@ pub const FLAG_RST: u8 = 0x04;
 pub const FLAG_PSH: u8 = 0x08;
 pub const FLAG_ACK: u8 = 0x10;
 
-// Keep the outer IPv4 packet <= 1476 B (20 IP + 32 TCP + 8 ctr + 1400 payload + 16 tag).
-// Many paths (PPPoE, tunnels) have an effective MTU below 1500; lab measurements on the
-// target path collapsed from ~113 Mbps at 1408 B payload (1484 B outer) to ~62 Mbps at
-// 1416 B (1492 B outer), so 1400 B leaves a safe margin while retaining ~99% efficiency.
+// Keep the outer IPv4 packet <= 1476 B, below PPPoE/1492 B MTU cliffs; see docs/protocol.md.
 pub const MAX_UDP_PAYLOAD: usize = 1400;
 pub const DATA_OVERHEAD: usize = 24; // ctr(8) + tag(16)
 pub const MAX_PACKET: usize = 1500;
 
-// ICMP transport: IPv4 Echo Request (8) client->server, Echo Reply (0) server->client.
-// Payload after the 8-byte ICMP header:
-//   fastcp ICMP header (12 B): magic/version(1), flags(1), reserved(2), session_id(8)
-//   handshake body (12 B): tsval_c(4), tsval_s(4), auth_token(4)
-// or data: counter(8) + ciphertext + tag(16).
+// ICMP transport: Echo Request (8) client->server, Echo Reply (0) server->client;
+// payload layout in docs/protocol.md.
 pub const ICMP_TYPE_ECHO_REPLY: u8 = 0;
 pub const ICMP_TYPE_ECHO_REQUEST: u8 = 8;
 pub const ICMP_HEADER_LEN: usize = 8;
@@ -121,12 +115,10 @@ fn tcp_checksum(src: Ipv4Addr, dst: Ipv4Addr, tcp: &[u8]) -> u16 {
     csum_fold(sum)
 }
 
-/// Write IPv4 + TCP headers (including options) into `buf`. The TCP checksum
-/// field is left zero; the caller fills it after the payload is in place.
+/// Write IPv4 + TCP headers (options included); TCP checksum is left zero for the caller.
 fn write_headers(buf: &mut [u8], spec: &PacketSpec, tcp_hdr_len: usize, total: usize) {
     let is_syn = spec.flags & FLAG_SYN != 0;
     let ip_id = IP_ID.fetch_add(1, Ordering::Relaxed);
-    // IPv4 header
     buf[..20].fill(0);
     buf[0] = 0x45;
     buf[1] = 0;
@@ -139,7 +131,6 @@ fn write_headers(buf: &mut [u8], spec: &PacketSpec, tcp_hdr_len: usize, total: u
     buf[16..20].copy_from_slice(&spec.dst.octets());
     let ip_csum = csum_fold(csum_add(0, &buf[..20]));
     buf[10..12].copy_from_slice(&ip_csum.to_be_bytes());
-    // TCP header
     let t = &mut buf[20..20 + tcp_hdr_len];
     t[..tcp_hdr_len].fill(0);
     t[0..2].copy_from_slice(&spec.sport.to_be_bytes());
@@ -194,9 +185,7 @@ pub fn build_packet(buf: &mut [u8], spec: &PacketSpec, payload: &[u8]) -> usize 
     total
 }
 
-/// Build a complete encrypted data packet (header + counter + ciphertext + tag)
-/// directly into `buf`, encrypting in place so no intermediate buffer or copy is
-/// needed. Returns the total IPv4 packet length.
+/// Build a complete encrypted data packet into `buf` in place; returns the IPv4 packet length.
 pub fn build_data_packet(
     buf: &mut [u8],
     spec: &PacketSpec,
@@ -348,8 +337,7 @@ pub fn build_icmp_handshake(
     total
 }
 
-/// Build a complete encrypted ICMP data packet (also used for zero-length keepalives),
-/// encrypting in place with no intermediate copy.
+/// Build a complete encrypted ICMP data packet in place (also used for keepalives).
 pub fn build_icmp_data_packet(
     buf: &mut [u8],
     spec: &IcmpSpec,
@@ -447,9 +435,7 @@ fn nonzero_u32(h: &blake3::Hash) -> u32 {
     if x == 0 { 1 } else { x }
 }
 
-/// Port-independent handshake material (v2): safe across NAT/CPE source-port
-/// rewriting, which would otherwise make the server derive a different ISN/key
-/// than the client and silently drop legitimate handshakes.
+/// Port-independent handshake transcript (v2); see docs/protocol.md for the NAT rationale.
 fn handshake_material_v2(label: &[u8], tsval_c: u32, tsval_s: u32) -> Vec<u8> {
     let mut v = Vec::with_capacity(40);
     v.extend_from_slice(b"fastcp-v2\0");
@@ -513,8 +499,7 @@ pub fn derive_key_material_v2(psk: &[u8; 32], tsval_c: u32, tsval_s: u32) -> Key
     }
 }
 
-// ICMP handshake material is domain-separated from TCP (different label and
-// session_id binding) even if the same tsval_c/tsval_s pair were ever reused.
+// Domain-separated from the TCP transcript; see docs/protocol.md.
 fn icmp_handshake_material(label: &[u8], tsval_c: u32, tsval_s: u32, session_id: u64) -> Vec<u8> {
     let mut v = Vec::with_capacity(64);
     v.extend_from_slice(b"fastcp-icmp-v1\0");
@@ -595,12 +580,7 @@ pub fn open_in_place(cipher: &Aes256Gcm, ctr: u64, buf: &mut [u8]) -> Option<usi
     Some(plain_len)
 }
 
-/// Sliding replay window of 1024 packet counters.
-///
-/// Stored as a ring of 1024 bits: sequence `max - d` lives at bit position
-/// `(pos + 1024 - d) & 1023`. Advancing `max` by the common 1-packet step is
-/// O(1) (no whole-window shift); larger advances clear only the newly skipped
-/// bits.
+/// Sliding 1024-bit replay window stored as a ring; see docs/protocol.md#replay-window.
 #[derive(Clone)]
 pub struct ReplayWindow {
     init: bool,

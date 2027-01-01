@@ -154,8 +154,7 @@ fn parse_client_config(
 fn main() {
     let mut args: Vec<String> = std::env::args().skip(1).collect();
     if args.is_empty() {
-        // Bare launch (double-click): behave as `fastcp client` when fastcp.conf sits next to
-        // the executable; otherwise show usage.
+        // Bare launch (double-click): act as client when fastcp.conf sits next to the exe.
         let has_conf = std::env::current_exe()
             .ok()
             .and_then(|exe| exe.parent().map(|dir| dir.join("fastcp.conf").is_file()))
@@ -181,8 +180,7 @@ fn main() {
     let mut sport: Option<u16> = None;
     let mut stats = false;
 
-    // Client mode: read config next to the executable (fastcp.conf) if present.
-    // CLI arguments are parsed afterwards and override config values.
+    // Config next to the exe is loaded first; CLI flags parsed below override it.
     if mode == "client" {
         if let Ok(exe) = std::env::current_exe() {
             if let Some(dir) = exe.parent() {

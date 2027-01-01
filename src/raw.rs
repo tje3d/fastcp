@@ -16,11 +16,8 @@ pub fn debug_enabled() -> bool {
     *DEBUG.get_or_init(|| std::env::var_os("FASTCP_DEBUG").is_some())
 }
 
-/// Target kernel buffer size for raw/UDP sockets. Kept at 1 MiB (instead of the
-/// earlier 4–8 MiB) to limit worst-case queueing latency under load: at
-/// 110 Mbps, 1 MiB is roughly 70 ms of buffered data, while still absorbing
-/// several batches of 64 × 1500 B packets. Per-session server UDP sockets also
-/// multiply by session count, so smaller buffers save kernel memory as well.
+/// Target kernel buffer size for raw/UDP sockets (1 MiB bounds queueing latency);
+/// see docs/platform-backends.md.
 pub const SOCKET_BUFFER_BYTES: i32 = 1024 * 1024;
 
 #[derive(Clone, Copy)]
@@ -78,9 +75,8 @@ impl TxBatch {
         self.meta.is_empty()
     }
 
-    /// Reserve `cap` bytes and let `build` write the packet; it returns the used length.
-    /// The backing buffer is initialized once and reused, so this does not zero-fill
-    /// (`Vec::resize`/`truncate` in the previous implementation did) for every packet.
+    /// Reserve `cap` bytes and let `build` write the packet; reuses the backing buffer
+    /// without zero-filling.
     #[inline]
     pub fn push<F: FnOnce(&mut [u8]) -> usize>(&mut self, dst: Ipv4Addr, cap: usize, build: F) {
         let off = self.used;
@@ -150,14 +146,8 @@ pub fn local_ipv4(iface: &str) -> io::Result<Ipv4Addr> {
     imp::local_ipv4(iface)
 }
 
-/// Resolve the interface selector for Linux/macOS.
-///
-/// Accepts an explicit interface name (returned unchanged), a local IPv4
-/// address (mapped to its interface), or empty/`auto`. For `auto` the client
-/// asks the kernel which local address would be used to reach `remote` and
-/// maps that address to its interface; the server (no remote) uses the default
-/// route interface. Tunnels/loopback are skipped for auto-detection because the
-/// raw backends expect Ethernet-framed traffic on a physical interface.
+/// Resolve the interface selector: explicit name, local IPv4, or `auto` (route lookup).
+/// See docs/platform-backends.md.
 #[cfg(not(windows))]
 pub fn resolve_device(dev: &str, remote: Option<Ipv4Addr>) -> io::Result<String> {
     let want = dev.trim();
@@ -318,10 +308,8 @@ pub fn tune_udp(udp: &std::net::UdpSocket, size: i32) {
 #[cfg(not(windows))]
 fn set_socket_buffer(fd: c_int, opt: c_int, size: i32) {
     unsafe {
-        // Linux clamps SO_RCVBUF/SO_SNDBUF to net.core.rmem_max/wmem_max (often only
-        // ~212 KB), which drops bursts before the userspace loop can drain them. Try the
-        // *FORCE variants first (requires CAP_NET_ADMIN; fastcp runs as root) so the
-        // requested multi-megabyte buffers actually take effect, then fall back.
+        // Linux clamps SO_*BUF to rmem_max/wmem_max (~212 KB); try the SO_*BUFFORCE
+        // variants first (needs CAP_NET_ADMIN). See docs/platform-backends.md.
         #[cfg(target_os = "linux")]
         {
             let force_opt = if opt == libc::SO_RCVBUF {
@@ -573,9 +561,8 @@ mod imp {
     }
 
     fn build_filter(f: RxFilter) -> Vec<SockFilter> {
-        // Classic BPF opcodes: LD H ABS=0x28, LD W ABS=0x20, LD B ABS=0x30,
-        // JEQ K=0x15, RET K=0x06. Offsets are Ethernet + fixed 20-byte IPv4 header
-        // (same assumption as the previous filter; fastcp never emits IP options).
+        // Classic BPF opcodes: LD H ABS=0x28, LD W ABS=0x20, LD B ABS=0x30, JEQ K=0x15, RET K=0x06.
+        // Offsets assume Ethernet + fixed 20-byte IPv4 header (fastcp emits no IP options).
         struct Asm {
             ins: Vec<SockFilter>,
             labels: Vec<usize>,
@@ -755,14 +742,11 @@ mod imp {
                 if libc::ioctl(fd, BIOCGBLEN, &mut actual_blen) < 0 || actual_blen == 0 {
                     actual_blen = buf_len;
                 }
-                // Make non-blocking.
                 let flags = libc::fcntl(fd, libc::F_GETFL, 0);
                 libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK);
 
-                // macOS overwrites the IP protocol field with the socket protocol
-                // (IPPROTO_RAW => 255), so open one raw-IP TX socket per enabled protocol.
-                // On macOS, raw IP sockets take the IP header by default; setting IP_HDRINCL
-                // makes sendto() fail with EINVAL, so leave it unset and send from byte 20.
+                // macOS overwrites the IP protocol with the socket protocol, so open one raw-IP
+                // TX socket per enabled protocol; send from byte 20 (IP_HDRINCL fails there).
                 let open_tx = |proto: c_int| -> io::Result<RawFd> {
                     let tx_fd = libc::socket(libc::AF_INET, libc::SOCK_RAW, proto);
                     if tx_fd < 0 {

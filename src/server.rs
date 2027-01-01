@@ -354,7 +354,6 @@ pub fn run(cfg: ServerCfg) -> io::Result<()> {
             }
         }
 
-        // Read replies from targets for readable sessions.
         for key in ready_keys.iter().copied() {
             match key {
                 PollKey::Tcp(k) => {
@@ -420,7 +419,6 @@ pub fn run(cfg: ServerCfg) -> io::Result<()> {
             }
         }
 
-        // Expire idle sessions and send keepalives on quiet ones.
         let mut expired = 0usize;
         tcp_sessions.retain(|_, s| {
             if now.duration_since(s.last_activity) > SESSION_TIMEOUT {
@@ -440,11 +438,8 @@ pub fn run(cfg: ServerCfg) -> io::Result<()> {
         });
         for (key, sess) in tcp_sessions.iter_mut() {
             if now.duration_since(sess.last_tx) >= KEEPALIVE_INTERVAL {
-                // Keepalive as an encrypted zero-length data packet (76 B) instead of
-                // a bare ACK-only packet (52 B); bare ACKs are what Windows paths
-                // appear to drop after handshake (client saw "no inbound traffic for 45s").
-                // Do not let outbound keepalives refresh last_activity, otherwise dead
-                // sessions would never hit SESSION_TIMEOUT.
+                // Encrypted zero-length keepalive instead of a bare ACK (dropped on some
+                // Windows paths); don't refresh last_activity. See docs/protocol.md.
                 let last_activity = sess.last_activity;
                 let _ = queue_data_tcp(
                     sess,
@@ -545,7 +540,6 @@ fn handle_tcp_packet(
         return;
     }
     if flags & FLAG_SYN != 0 && flags & FLAG_ACK == 0 {
-        // New tunnel handshake.
         let tsval_c = match tsval {
             Some(v) => v,
             None => return,

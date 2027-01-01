@@ -1,26 +1,6 @@
 #!/usr/bin/env bash
 # Cross-compile fastcp for Windows (x86-64 MSVC, static CRT) from macOS/Linux.
-#
-# Same MSVC recipe as the other Windows Rust apps on this machine (udp2gui, dazi):
-# cargo-xwin + clang-cl/llvm-lib/llvm-windres + lld-link (or rust-lld), with
-# `-C target-feature=+crt-static` so the resulting exe needs no VCRUNTIME140.dll /
-# UCRT redistributable. build.rs compiles windows/fastcp.rc + fastcp.exe.manifest
-# with llvm-windres --target=pe-x86-64 and links the COFF resource object.
-#
-# Requirements:
-#   - rustup (the x86_64-pc-windows-msvc target is installed automatically)
-#   - cargo-xwin (installed automatically if missing)
-#   - clang-cl, llvm-lib and llvm-windres from LLVM (macOS: brew install llvm or
-#     llvm@22; Debian/Ubuntu: apt install clang llvm)
-#   - lld-link (optional: falls back to rust-lld from the active Rust toolchain)
-#
-# Usage:
-#   ./scripts/build-windows.sh
-#   RUSTFLAGS="..." ./scripts/build-windows.sh   # extra rustflags are preserved
-#
-# On Windows itself, build natively with Visual Studio Build Tools + LLVM
-# (clang-cl/llvm-windres) via `cargo build --release --target x86_64-pc-windows-msvc`
-# (set WINDRES to llvm-windres.exe if it is not in PATH).
+# Requirements, usage, and native-Windows build notes: docs/platform-backends.md.
 
 set -euo pipefail
 

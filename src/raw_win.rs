@@ -1,19 +1,4 @@
-// Windows backend: embedded WinDivert 2.2.2 (WFP driver + DLL).
-//
-// `WinDivert.dll` and `WinDivert64.sys` are compiled into the executable with
-// include_bytes! and extracted to %LOCALAPPDATA%\fastcp\windivert-2.2.2 on first
-// use. WinDivertOpen() auto-installs/loads the signed driver on demand (needs
-// Administrator). No Npcap, SDK, import library or separate installer is needed.
-//
-// RX: a background thread blocks in WinDivertRecvEx() (batched up to 64 packets)
-// and feeds a queue drained by recv_packets(); each push also signals an event
-// waited on (together with per-UDP-socket WSA events) by wait_io() via
-// WaitForMultipleObjects, so inbound tunnel packets wake the main loop
-// immediately. Captured inbound packets are dropped by WinDivert, so the Windows
-// TCP stack never sees them and never sends RSTs (no iptables rule required).
-// TX: WinDivertSendEx() batches outbound injections (up to 255 packets per call)
-// with WINDIVERT_ADDRESS.Outbound = 1. The RX handle filter is inbound-only, so
-// injected outbound packets are never captured by our own RX handle.
+// Windows backend: embedded WinDivert 2.2.2; see docs/platform-backends.md.
 use super::*;
 use std::collections::{HashMap, VecDeque};
 use std::ffi::{c_char, c_int, c_void, CString};
@@ -86,10 +71,6 @@ pub fn set_udp_buffers(udp: &UdpSocket, size: i32) {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Embedded WinDivert binaries (third_party/windivert/)
-// ---------------------------------------------------------------------------
-
 const WD_DLL_BYTES: &[u8] = include_bytes!("../third_party/windivert/WinDivert.dll");
 const WD_SYS_BYTES: &[u8] = include_bytes!("../third_party/windivert/WinDivert64.sys");
 const WD_LICENSE_BYTES: &[u8] = include_bytes!("../third_party/windivert/LICENSE");
@@ -141,9 +122,8 @@ const WD_OUTBOUND_BIT: u32 = 1 << 17;
 const WD_ADDR_SIZE: usize = 80;
 const WD_BATCH_MAX: usize = 255;
 
-/// Matches `WINDIVERT_ADDRESS` (sizeof = 80 on x86_64):
-/// INT64 Timestamp; UINT32 Layer:8, Event:8, bits...; UINT32 Reserved2;
-/// union { struct { UINT32 IfIdx; UINT32 SubIfIdx; }; UINT8 Reserved3[64]; }.
+/// Mirrors `WINDIVERT_ADDRESS` (80 bytes on x86_64): timestamp, bitfields, reserved,
+/// and the IfIdx/SubIfIdx union padded to 64 bytes.
 #[repr(C)]
 #[derive(Clone, Copy)]
 struct WdAddress {
@@ -298,18 +278,13 @@ fn open_handle(api: &WdApi, filter: &str, flags: u64) -> io::Result<Handle> {
 
 fn tune_handle(api: &WdApi, h: Handle) {
     unsafe {
-        // Keep queues large enough to absorb bursts but bounded so a slow
-        // reader cannot build hundreds of milliseconds of latency (1 MiB is
-        // ~70 ms at 110 Mbps). Failures here are harmless.
+        // Bound queues so a slow reader can't build huge latency (1 MiB ≈ 70 ms at
+        // 110 Mbps); failures here are harmless.
         (api.set_param)(h, WD_PARAM_QUEUE_LENGTH, 1024);
         (api.set_param)(h, WD_PARAM_QUEUE_SIZE, SOCKET_BUFFER_BYTES as u64);
         (api.set_param)(h, WD_PARAM_QUEUE_TIME, 500);
     }
 }
-
-// ---------------------------------------------------------------------------
-// Local IPv4 resolution (iphlpapi!GetAdaptersInfo)
-// ---------------------------------------------------------------------------
 
 type GetAdaptersInfoFn = unsafe extern "system" fn(*mut IpAdapterInfo, *mut u32) -> u32;
 
@@ -489,10 +464,6 @@ pub fn local_ipv4(iface: &str) -> io::Result<Ipv4Addr> {
     }
 }
 
-// ---------------------------------------------------------------------------
-// WinDivert raw socket
-// ---------------------------------------------------------------------------
-
 const RX_BATCH: usize = 64;
 const RX_SLOT: usize = 2048;
 const RX_QUEUE_MAX: usize = 1024;
@@ -501,9 +472,8 @@ const RX_FREE_MAX: usize = 1024;
 // WaitForMultipleObjects accepts at most 64 handles; one is the WinDivert RX event.
 const MAX_UDP_WAIT: usize = 63;
 
-/// Incoming packet queue plus a pool of reusable packet buffers.
-/// The RX thread copies into pooled `Vec`s (no heap allocation per packet after
-/// warm-up) and `recv_packets` returns the buffers to the free list after use.
+/// Incoming packet queue plus a pool of reusable packet buffers (no per-packet
+/// allocation after warm-up).
 struct RxState {
     ready: VecDeque<Vec<u8>>,
     free: Vec<Vec<u8>>,
@@ -914,13 +884,7 @@ impl RawSocket {
     }
 
     /// Wait until RX packets are queued or any UDP socket is readable (or timeout).
-    ///
-    /// Event-driven: the WinDivert RX thread signals `self.event` on every queued packet,
-    /// and each local UDP socket has a WSA event (FD_READ) waited on together with it via
-    /// WaitForMultipleObjects. This wakes immediately on either source. The previous
-    /// implementation polled only the UDP sockets with a 2 ms WSAPoll timeout while
-    /// re-checking the RX queue between iterations; Windows quantises that timeout to the
-    /// default ~15.6 ms timer tick, adding ~8-10 ms average latency to inbound tunnel packets.
+    /// Event-driven via WinDivert RX event + WSA events; see docs/platform-backends.md.
     pub fn wait_io(&mut self, udps: &[&UdpSocket], timeout_ms: i32) -> io::Result<(bool, Vec<bool>)> {
         self.sync_udp_events(udps)?;
         let deadline = Instant::now() + Duration::from_millis(timeout_ms.max(0) as u64);
@@ -984,9 +948,8 @@ impl RawSocket {
                 if r == WAIT_FAILED {
                     return Err(io::Error::last_os_error());
                 }
-                // Index 0 is the auto-reset RX event (already consumed by the wait).
-                // For a UDP event (index >= 1), enumerate/reset it so it does not stay
-                // signaled; the next loop iteration confirms readiness with WSAPoll(0).
+                // Index 0 is the auto-reset RX event (already consumed); reset UDP events
+                // so they don't stay signaled, then confirm readiness with WSAPoll(0).
                 let idx = r as usize;
                 if idx >= 1 && idx < handles.len() {
                     let fd = udps[idx - 1].as_raw_socket() as usize;
@@ -998,9 +961,8 @@ impl RawSocket {
                     }
                 }
             } else {
-                // More than 63 UDP sessions: WaitForMultipleObjects cannot cover them all.
-                // Fall back to short polling for all sockets; socket events stay registered
-                // and are reset on demand if the count later drops back to <= 63.
+                // >63 UDP sessions exceed WaitForMultipleObjects: fall back to short polling;
+                // socket events stay registered for when the count drops back to <= 63.
                 unsafe {
                     WSAPoll(pfds.as_mut_ptr(), pfds.len() as u32, rem.min(2) as c_int);
                 }

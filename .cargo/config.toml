@@ -1,6 +1,5 @@
-# Enable ARMv8 crypto (AES + PMULL) backends in RustCrypto's aes/polyval crates.
-# Without these cfgs, macOS arm64 builds silently fall back to pure-software
-# AES and GHASH (the x86_64 backends are enabled by default at runtime).
+# Enable ARMv8 crypto (AES + PMULL) backends in RustCrypto's aes/polyval crates;
+# without these cfgs aarch64 builds fall back to pure-software AES and GHASH.
 [target.aarch64-apple-darwin]
 rustflags = ["--cfg", "aes_armv8", "--cfg", "polyval_armv8"]
 

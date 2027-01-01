@@ -1,24 +1,5 @@
-# fastcp client configuration example.
-# Save this file as "fastcp.conf" next to the fastcp / fastcp.exe executable.
-# Client mode loads it automatically; command-line flags override its values.
-#
-# Format: key = value   (# or ; starts a comment; surrounding quotes are optional)
-#
-# Windows: the exe requests Administrator via UAC automatically (just double-click it with
-#   this fastcp.conf beside it to start in client mode). Embedded WinDivert 2.2.2 is
-#   extracted and loaded automatically (no Npcap/installer needed). dev may be:
-#     auto                      -> first IPv4 adapter with a default gateway
-#     <adapter substring>       -> e.g. "Wi-Fi", "Ethernet", "Realtek", "Intel"
-#     <local IPv4 address>      -> e.g. 192.168.1.50 (most deterministic)
-# macOS:   run with sudo; dev may be auto (default; interface routed to the server),
-#          an interface name (en0/en5), or a local IPv4 address.
-# Linux:   run as root; dev may be auto (default; interface routed to the server),
-#          an interface name (eth0/wlan0), or a local IPv4 address.
-#
-# mode: tcp (default fake-TCP) or icmp (ICMP echo request/reply transport).
-#   In icmp mode, remote is the server IPv4 address (IPv4:port is also accepted and
-#   the port is ignored; ICMP has no ports). One client process uses one mode.
-#   The server must be started with --mode icmp or --mode both.
+# fastcp client configuration example — save as fastcp.conf next to fastcp / fastcp.exe.
+# Format (key = value, # or ; comments) and all keys: README.md (Configuration).
 
 key = change-me-to-a-strong-secret
 mode = tcp

@@ -8,12 +8,7 @@ use std::os::fd::AsRawFd;
 use std::time::{Duration, Instant};
 
 /// Local UDP socket towards the tunnelled application.
-///
-/// Once the peer is known, the socket is `connect()`ed so reply datagrams use
-/// `send` (no per-packet destination lookup) and receive filtering is cheaper.
-/// To preserve the old behaviour where a restarted local application comes from
-/// a new ephemeral port, a connected socket is rebound after 2 s without local
-/// receive traffic; the next packet then discovers the new peer again.
+/// Connected when the peer is known, rebound unconnected after 2 s idle; see docs/protocol.md.
 struct LocalUdp {
     sock: UdpSocket,
     local: SocketAddrV4,
@@ -40,10 +35,8 @@ impl LocalUdp {
 
     fn maybe_reset_idle(&mut self, now: Instant) {
         if self.connected && now.duration_since(self.last_rx) >= Duration::from_secs(2) {
-            // Rebind unconnected so a local app restart with a new source port is
-            // accepted again (AF_UNSPEC disconnect is not portable, e.g. macOS).
-            // Keep the last peer so downstream-only traffic can still be delivered
-            // via send_to until the local app sends a packet and is re-connected.
+            // Rebind unconnected so a restarted app on a new port is accepted (AF_UNSPEC
+            // disconnect is not portable); keep the last peer. See docs/protocol.md.
             if let Ok(mut s) = Self::bind(self.local) {
                 s.peer = self.peer;
                 s.last_rx = now;
@@ -263,7 +256,6 @@ fn run_tcp(cfg: ClientCfg) -> io::Result<()> {
     loop {
         let now = Instant::now();
         udp.maybe_reset_idle(now);
-        // Handshake retransmit / keepalive / dead-link detection.
         if !conn.established {
             if now.duration_since(conn.last_syn) >= Duration::from_millis(300) {
                 if conn.syn_attempts < 20 {
@@ -279,11 +271,8 @@ fn run_tcp(cfg: ClientCfg) -> io::Result<()> {
             }
         } else {
             if now.duration_since(conn.last_tx) >= Duration::from_secs(2) {
-                // Encrypted zero-length data packet instead of a bare ACK-only keepalive:
-                // some Windows firewalls/WFP paths drop payload-less TCP ACKs, which
-                // caused idle Windows clients to hit the 45 s "no inbound traffic" timer.
-                // Peers silently ignore the empty plaintext (backward compatible: old
-                // peers decrypt it, skip the zero-byte UDP send, and refresh last_rx).
+                // Encrypted zero-length keepalive: some Windows paths drop bare ACKs;
+                // peers ignore empty plaintext. See docs/protocol.md.
                 queue_data(&mut conn, &[], local_ip, remote, now, &mut batch);
             }
             if now.duration_since(conn.last_rx) > Duration::from_secs(45) {
@@ -427,8 +416,8 @@ fn run_tcp(cfg: ClientCfg) -> io::Result<()> {
                 }
             })?;
             if dbg && got > 0 { eprintln!("[debug] raw rx {} packets", got); }
-            // Cumulative ACK for received data (real TCP behaviour, keeps DPI/stateful
-            // middleboxes happy; without it downlink stalls after ~106 packets).
+            // Cumulative ACK keeps stateful middleboxes happy; without it downlink stalls
+            // after ~106 packets.
             if got_data && conn.established {
                 queue_ack(&mut conn, local_ip, remote, now, &mut batch);
             }
@@ -577,9 +566,8 @@ fn run_icmp(cfg: ClientCfg) -> io::Result<()> {
     let remote_ip = *cfg.remote.ip();
     let dev = crate::raw::resolve_device(&cfg.dev, Some(remote_ip))?;
     let local_ip = local_ipv4(&dev)?;
-    // Fixed echo id/seq for the lifetime of this process: keeps the Windows/macOS
-    // kernel filter selective (`icmp.Body == id<<16 | seq`) without needing to
-    // reinstall filters, and the server always echoes the latest id/seq it saw.
+    // Fixed echo id/seq lets kernel filters match icmp.Body without reinstall;
+    // the server echoes the latest id/seq. See docs/protocol.md.
     let icmp_id = (random_u32() & 0xffff) as u16;
     let icmp_id = if icmp_id == 0 { 0x4242 } else { icmp_id };
     let icmp_seq = (random_u32() & 0xffff) as u16;
@@ -619,7 +607,6 @@ fn run_icmp(cfg: ClientCfg) -> io::Result<()> {
     loop {
         let now = Instant::now();
         udp.maybe_reset_idle(now);
-        // Handshake retransmit / keepalive / dead-link detection.
         if !conn.established {
             if now.duration_since(conn.last_syn) >= Duration::from_millis(300) {
                 if conn.syn_attempts < 20 {

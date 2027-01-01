@@ -3,7 +3,6 @@ use std::path::PathBuf;
 use std::process::Command;
 
 fn find_tool(name: &str) -> Option<PathBuf> {
-    // 1) PATH
     if let Some(paths) = env::var_os("PATH") {
         for dir in env::split_paths(&paths) {
             let p = dir.join(name);
@@ -12,8 +11,7 @@ fn find_tool(name: &str) -> Option<PathBuf> {
             }
         }
     }
-    // 2) Common LLVM locations (Homebrew / Linux distro packages), including versioned
-    //    formulae such as /opt/homebrew/opt/llvm@22/bin.
+    // Also probe common LLVM locations (Homebrew, distro packages, versioned formulae).
     let mut dirs: Vec<PathBuf> = vec![
         PathBuf::from("/opt/homebrew/opt/llvm/bin"),
         PathBuf::from("/usr/local/opt/llvm/bin"),
@@ -56,8 +54,7 @@ fn main() {
     let win_dir = manifest_dir.join("windows");
     let obj = out_dir.join("fastcp-resource.o");
 
-    // MSVC: llvm-windres (from LLVM, e.g. Homebrew llvm@22) with an explicit x86-64 PE target;
-    // without --target it would emit an object for the host architecture (e.g. arm64).
+    // MSVC: llvm-windres needs an explicit x86-64 PE target or emits a host-arch object;
     // GNU (MinGW): x86_64-w64-mingw32-windres.
     let default_tool = if is_msvc { "llvm-windres" } else { "x86_64-w64-mingw32-windres" };
     let explicit = env::var("WINDRES").ok().filter(|s| !s.is_empty());
