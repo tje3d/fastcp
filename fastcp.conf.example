@@ -1,0 +1,18 @@
+# fastcp client configuration example.
+# Save this file as "fastcp.conf" next to the fastcp / fastcp.exe executable.
+# Client mode loads it automatically; command-line flags override its values.
+#
+# Format: key = value   (# or ; starts a comment; surrounding quotes are optional)
+#
+# Windows: install Npcap and run as Administrator first.
+#   dev may be an Npcap device name (\Device\NPF_{GUID}) or a substring of the
+#   adapter description, for example "Ethernet", "Wi-Fi", or "Realtek".
+# macOS:   run with sudo; dev is the network interface, e.g. en0 or en5.
+# Linux:   run as root; dev is the network interface, e.g. eth0 or wlan0.
+
+key = change-me-to-a-strong-secret
+remote = 203.0.113.10:8080
+dev = Ethernet
+local = 127.0.0.1:18444
+sport = 24680
+stats = true

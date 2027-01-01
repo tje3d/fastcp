@@ -1,0 +1,451 @@
+// fastcp wire protocol: UDP datagrams tunnelled inside fake IPv4/TCP packets.
+use aes_gcm::aead::{AeadInPlace, KeyInit};
+use aes_gcm::{Aes256Gcm, Nonce, Tag};
+use std::net::Ipv4Addr;
+use std::sync::atomic::{AtomicU16, Ordering};
+
+pub const FLAG_FIN: u8 = 0x01;
+pub const FLAG_SYN: u8 = 0x02;
+pub const FLAG_RST: u8 = 0x04;
+#[allow(dead_code)]
+pub const FLAG_PSH: u8 = 0x08;
+pub const FLAG_ACK: u8 = 0x10;
+
+pub const MAX_UDP_PAYLOAD: usize = 1424; // 1500 - ip20 - tcp32 - ctr8 - tag16
+pub const DATA_OVERHEAD: usize = 24; // ctr(8) + tag(16)
+pub const MAX_PACKET: usize = 1500;
+
+const AAD: &[u8] = b"fastcp-v1-data";
+static IP_ID: AtomicU16 = AtomicU16::new(1);
+
+#[derive(Clone, Copy)]
+pub struct PacketSpec {
+    pub src: Ipv4Addr,
+    pub dst: Ipv4Addr,
+    pub sport: u16,
+    pub dport: u16,
+    pub seq: u32,
+    pub ack: u32,
+    pub flags: u8,
+    pub tsval: u32,
+    pub tsecr: u32,
+}
+
+pub struct ParsedTcp<'a> {
+    pub src: Ipv4Addr,
+    pub dst: Ipv4Addr,
+    pub sport: u16,
+    pub dport: u16,
+    pub seq: u32,
+    pub ack: u32,
+    pub flags: u8,
+    pub tsval: Option<u32>,
+    pub tsecr: Option<u32>,
+    pub payload: &'a [u8],
+}
+
+#[inline]
+fn csum_add(mut sum: u32, data: &[u8]) -> u32 {
+    let mut chunks = data.chunks_exact(2);
+    for c in &mut chunks {
+        sum += u16::from_be_bytes([c[0], c[1]]) as u32;
+    }
+    let rem = chunks.remainder();
+    if let Some(&b) = rem.first() {
+        sum += (b as u32) << 8;
+    }
+    sum
+}
+
+#[inline]
+fn csum_fold(mut sum: u32) -> u16 {
+    while sum >> 16 != 0 {
+        sum = (sum & 0xffff) + (sum >> 16);
+    }
+    !(sum as u16)
+}
+
+#[inline]
+fn tcp_checksum(src: Ipv4Addr, dst: Ipv4Addr, tcp: &[u8]) -> u16 {
+    let mut pseudo = [0u8; 12];
+    pseudo[..4].copy_from_slice(&src.octets());
+    pseudo[4..8].copy_from_slice(&dst.octets());
+    pseudo[9] = 6;
+    pseudo[10..12].copy_from_slice(&(tcp.len() as u16).to_be_bytes());
+    let sum = csum_add(0, &pseudo);
+    let sum = csum_add(sum, tcp);
+    csum_fold(sum)
+}
+
+/// Build one IPv4+TCP packet into `buf`, returning its total length.
+pub fn build_packet(buf: &mut [u8], spec: &PacketSpec, payload: &[u8]) -> usize {
+    let is_syn = spec.flags & FLAG_SYN != 0;
+    let tcp_hdr_len = if is_syn { 44 } else { 32 };
+    let total = 20 + tcp_hdr_len + payload.len();
+    assert!(total <= buf.len() && total <= MAX_PACKET);
+    let ip_id = IP_ID.fetch_add(1, Ordering::Relaxed);
+    // IPv4 header
+    buf[..20].fill(0);
+    buf[0] = 0x45;
+    buf[1] = 0;
+    buf[2..4].copy_from_slice(&(total as u16).to_be_bytes());
+    buf[4..6].copy_from_slice(&ip_id.to_be_bytes());
+    buf[6..8].copy_from_slice(&0x4000u16.to_be_bytes()); // DF
+    buf[8] = 64;
+    buf[9] = 6; // TCP
+    buf[12..16].copy_from_slice(&spec.src.octets());
+    buf[16..20].copy_from_slice(&spec.dst.octets());
+    let ip_csum = csum_fold(csum_add(0, &buf[..20]));
+    buf[10..12].copy_from_slice(&ip_csum.to_be_bytes());
+    // TCP header
+    let t = &mut buf[20..20 + tcp_hdr_len];
+    t[..tcp_hdr_len].fill(0);
+    t[0..2].copy_from_slice(&spec.sport.to_be_bytes());
+    t[2..4].copy_from_slice(&spec.dport.to_be_bytes());
+    t[4..8].copy_from_slice(&spec.seq.to_be_bytes());
+    t[8..12].copy_from_slice(&spec.ack.to_be_bytes());
+    t[12] = ((tcp_hdr_len / 4) as u8) << 4;
+    t[13] = spec.flags;
+    t[14..16].copy_from_slice(&64240u16.to_be_bytes());
+    // t[16..18] checksum, t[18..20] urgent
+    if is_syn {
+        let o = &mut t[20..44];
+        o[0..4].copy_from_slice(&[2, 4, 0x05, 0xb4]); // MSS 1460
+        o[4] = 4;
+        o[5] = 2; // SACK permitted
+        o[6] = 8;
+        o[7] = 10; // Timestamps
+        o[8..12].copy_from_slice(&spec.tsval.to_be_bytes());
+        o[12..16].copy_from_slice(&spec.tsecr.to_be_bytes());
+        o[16] = 1;
+        o[17] = 1; // NOP NOP
+        o[18] = 3;
+        o[19] = 3;
+        o[20] = 7; // Window scale 7
+        // remaining 3 bytes are EOL padding
+    } else {
+        let o = &mut t[20..32];
+        o[0] = 1;
+        o[1] = 1;
+        o[2] = 8;
+        o[3] = 10;
+        o[4..8].copy_from_slice(&spec.tsval.to_be_bytes());
+        o[8..12].copy_from_slice(&spec.tsecr.to_be_bytes());
+    }
+    buf[20 + tcp_hdr_len..total].copy_from_slice(payload);
+    let csum = tcp_checksum(spec.src, spec.dst, &buf[20..total]);
+    buf[36..38].copy_from_slice(&csum.to_be_bytes());
+    total
+}
+
+#[inline]
+pub fn parse_packet(pkt: &[u8]) -> Option<ParsedTcp<'_>> {
+    if pkt.len() < 40 || (pkt[0] >> 4) != 4 {
+        return None;
+    }
+    let ihl = ((pkt[0] & 0x0f) as usize) * 4;
+    if ihl < 20 || pkt.len() < ihl + 20 || pkt[9] != 6 {
+        return None;
+    }
+    let total = u16::from_be_bytes([pkt[2], pkt[3]]) as usize;
+    if total > pkt.len() || total < ihl + 20 {
+        return None;
+    }
+    // Ignore fragmented IPv4 packets (MF flag or fragment offset).
+    if u16::from_be_bytes([pkt[6], pkt[7]]) & 0x3fff != 0 {
+        return None;
+    }
+    let tcp = &pkt[ihl..total];
+    let doff = ((tcp[12] >> 4) as usize) * 4;
+    if doff < 20 || doff > tcp.len() {
+        return None;
+    }
+    let mut tsval = None;
+    let mut tsecr = None;
+    if doff > 20 {
+        let mut i = 20;
+        while i < doff {
+            match tcp[i] {
+                0 => break,
+                1 => i += 1,
+                k => {
+                    if i + 1 >= doff {
+                        break;
+                    }
+                    let l = tcp[i + 1] as usize;
+                    if l < 2 || i + l > doff {
+                        break;
+                    }
+                    if k == 8 && l == 10 {
+                        tsval = Some(u32::from_be_bytes([tcp[i + 2], tcp[i + 3], tcp[i + 4], tcp[i + 5]]));
+                        tsecr = Some(u32::from_be_bytes([tcp[i + 6], tcp[i + 7], tcp[i + 8], tcp[i + 9]]));
+                    }
+                    i += l;
+                }
+            }
+        }
+    }
+    Some(ParsedTcp {
+        src: Ipv4Addr::new(pkt[12], pkt[13], pkt[14], pkt[15]),
+        dst: Ipv4Addr::new(pkt[16], pkt[17], pkt[18], pkt[19]),
+        sport: u16::from_be_bytes([tcp[0], tcp[1]]),
+        dport: u16::from_be_bytes([tcp[2], tcp[3]]),
+        seq: u32::from_be_bytes([tcp[4], tcp[5], tcp[6], tcp[7]]),
+        ack: u32::from_be_bytes([tcp[8], tcp[9], tcp[10], tcp[11]]),
+        flags: tcp[13],
+        tsval,
+        tsecr,
+        payload: &tcp[doff..],
+    })
+}
+
+pub fn derive_psk_key(psk: &str) -> [u8; 32] {
+    *blake3::hash(psk.as_bytes()).as_bytes()
+}
+
+fn handshake_material(
+    label: &[u8],
+    tsval_c: u32,
+    tsval_s: u32,
+    cport: u16,
+    sport: u16,
+) -> Vec<u8> {
+    let mut v = Vec::with_capacity(48);
+    v.extend_from_slice(b"fastcp-v1\0");
+    v.extend_from_slice(label);
+    v.push(0);
+    v.extend_from_slice(&tsval_c.to_be_bytes());
+    v.extend_from_slice(&tsval_s.to_be_bytes());
+    v.extend_from_slice(&cport.to_be_bytes());
+    v.extend_from_slice(&sport.to_be_bytes());
+    v
+}
+
+#[inline]
+fn nonzero_u32(h: &blake3::Hash) -> u32 {
+    let x = u32::from_be_bytes([h.as_bytes()[0], h.as_bytes()[1], h.as_bytes()[2], h.as_bytes()[3]]);
+    if x == 0 { 1 } else { x }
+}
+
+pub fn client_isn(psk: &[u8; 32], tsval_c: u32, cport: u16, sport: u16) -> u32 {
+    let m = handshake_material(b"syn", tsval_c, 0, cport, sport);
+    nonzero_u32(&blake3::keyed_hash(psk, &m))
+}
+
+pub fn server_isn(psk: &[u8; 32], tsval_c: u32, tsval_s: u32, cport: u16, sport: u16) -> u32 {
+    let m = handshake_material(b"synack", tsval_c, tsval_s, cport, sport);
+    nonzero_u32(&blake3::keyed_hash(psk, &m))
+}
+
+pub struct KeyMaterial {
+    pub c2s: [u8; 32],
+    pub s2c: [u8; 32],
+}
+
+pub fn derive_key_material(psk: &[u8; 32], tsval_c: u32, tsval_s: u32, cport: u16, sport: u16) -> KeyMaterial {
+    let m = handshake_material(b"keys", tsval_c, tsval_s, cport, sport);
+    let mut c2s_in = Vec::with_capacity(m.len() + 3);
+    c2s_in.extend_from_slice(b"c2s");
+    c2s_in.extend_from_slice(&m);
+    let mut s2c_in = Vec::with_capacity(m.len() + 3);
+    s2c_in.extend_from_slice(b"s2c");
+    s2c_in.extend_from_slice(&m);
+    KeyMaterial {
+        c2s: *blake3::keyed_hash(psk, &c2s_in).as_bytes(),
+        s2c: *blake3::keyed_hash(psk, &s2c_in).as_bytes(),
+    }
+}
+
+#[inline]
+pub fn make_cipher(key: &[u8; 32]) -> Aes256Gcm {
+    Aes256Gcm::new_from_slice(key).expect("32-byte key")
+}
+
+#[inline]
+fn nonce_from_ctr(ctr: u64) -> [u8; 12] {
+    let mut n = [0u8; 12];
+    n[4..12].copy_from_slice(&ctr.to_be_bytes());
+    n
+}
+
+/// Encrypt plaintext in `buf[..plain_len]` in place, appending a 16-byte tag.
+/// Returns ciphertext+tag length (plain_len + 16).
+#[inline]
+pub fn seal_in_place(cipher: &Aes256Gcm, ctr: u64, buf: &mut [u8], plain_len: usize) -> usize {
+    let nonce_bytes = nonce_from_ctr(ctr);
+    let nonce = Nonce::from_slice(&nonce_bytes);
+    let tag = cipher
+        .encrypt_in_place_detached(nonce, AAD, &mut buf[..plain_len])
+        .expect("in-place encrypt");
+    buf[plain_len..plain_len + 16].copy_from_slice(&tag);
+    plain_len + 16
+}
+
+/// Decrypt ciphertext+tag in `buf` in place. Returns plaintext length.
+#[inline]
+pub fn open_in_place(cipher: &Aes256Gcm, ctr: u64, buf: &mut [u8]) -> Option<usize> {
+    if buf.len() < 16 {
+        return None;
+    }
+    let plain_len = buf.len() - 16;
+    let nonce_bytes = nonce_from_ctr(ctr);
+    let nonce = Nonce::from_slice(&nonce_bytes);
+    let (ct, tag_slice) = buf.split_at_mut(plain_len);
+    let tag = *Tag::from_slice(tag_slice);
+    cipher.decrypt_in_place_detached(nonce, AAD, ct, &tag).ok()?;
+    Some(plain_len)
+}
+
+/// Sliding replay window of 1024 packet counters.
+#[derive(Clone)]
+pub struct ReplayWindow {
+    init: bool,
+    max: u64,
+    bits: [u64; 16],
+}
+
+impl ReplayWindow {
+    pub fn new() -> Self {
+        ReplayWindow { init: false, max: 0, bits: [0; 16] }
+    }
+
+    pub fn accept(&mut self, seq: u64) -> bool {
+        if !self.init {
+            self.init = true;
+            self.max = seq;
+            self.bits = [0; 16];
+            self.bits[0] = 1;
+            return true;
+        }
+        if seq > self.max {
+            let diff = seq - self.max;
+            if diff >= 1024 {
+                self.bits = [0; 16];
+            } else {
+                self.shift(diff as usize);
+            }
+            self.max = seq;
+            self.bits[0] |= 1;
+            true
+        } else {
+            let d = (self.max - seq) as usize;
+            if d >= 1024 {
+                return false;
+            }
+            let w = d / 64;
+            let b = d % 64;
+            if (self.bits[w] >> b) & 1 == 1 {
+                return false;
+            }
+            self.bits[w] |= 1u64 << b;
+            true
+        }
+    }
+
+    fn shift(&mut self, n: usize) {
+        let ws = n / 64;
+        let bs = n % 64;
+        let old = self.bits;
+        for i in (0..16).rev() {
+            let mut v = 0u64;
+            if i >= ws {
+                v = old[i - ws] << bs;
+                if bs > 0 && i > ws {
+                    v |= old[i - ws - 1] >> (64 - bs);
+                }
+            }
+            self.bits[i] = v;
+        }
+    }
+}
+
+pub fn random_u32() -> u32 {
+    let mut b = [0u8; 4];
+    if let Ok(mut f) = std::fs::File::open("/dev/urandom") {
+        use std::io::Read;
+        let _ = f.read_exact(&mut b);
+    }
+    let v = u32::from_ne_bytes(b);
+    if v == 0 { 1 } else { v }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn packet_roundtrip() {
+        let mut buf = [0u8; 1500];
+        let spec = PacketSpec {
+            src: Ipv4Addr::new(10, 0, 0, 1),
+            dst: Ipv4Addr::new(10, 0, 0, 2),
+            sport: 12345,
+            dport: 8080,
+            seq: 111,
+            ack: 222,
+            flags: FLAG_SYN,
+            tsval: 0x11223344,
+            tsecr: 0,
+        };
+        let n = build_packet(&mut buf, &spec, &[]);
+        assert_eq!(n, 64);
+        let p = parse_packet(&buf[..n]).unwrap();
+        assert_eq!(p.sport, 12345);
+        assert_eq!(p.dport, 8080);
+        assert_eq!(p.seq, 111);
+        assert_eq!(p.tsval, Some(0x11223344));
+        let spec2 = PacketSpec { flags: FLAG_ACK | FLAG_PSH, seq: 500, ack: 600, tsval: 7, tsecr: 9, ..spec.clone() };
+        let payload = b"hello world";
+        let n = build_packet(&mut buf, &spec2, payload);
+        assert_eq!(n, 20 + 32 + payload.len());
+        let p = parse_packet(&buf[..n]).unwrap();
+        assert_eq!(p.payload, payload);
+        assert_eq!(p.tsval, Some(7));
+        assert_eq!(p.tsecr, Some(9));
+        // checksum verification for IP header
+        let sum = csum_add(0, &buf[..20]);
+        assert_eq!(csum_fold(sum), 0);
+    }
+
+    #[test]
+    fn crypto_roundtrip() {
+        let psk = derive_psk_key("secret");
+        let ts_c = 0xdeadbeef;
+        let _cip = Ipv4Addr::new(192, 168, 1, 2);
+        let _sip = Ipv4Addr::new(5, 6, 7, 8);
+        let ic = client_isn(&psk, ts_c, 40000, 8080);
+        let ts_s = 0x12345678;
+        let is = server_isn(&psk, ts_c, ts_s, 40000, 8080);
+        assert_eq!(ic, client_isn(&psk, ts_c, 40000, 8080));
+        assert_eq!(is, server_isn(&psk, ts_c, ts_s, 40000, 8080));
+        let km = derive_key_material(&psk, ts_c, ts_s, 40000, 8080);
+        let c = make_cipher(&km.c2s);
+        let mut buf = [0u8; 1500];
+        let msg = b"hello hysteria";
+        buf[..msg.len()].copy_from_slice(msg);
+        let n = seal_in_place(&c, 5, &mut buf, msg.len());
+        assert_eq!(n, msg.len() + 16);
+        let p = open_in_place(&c, 5, &mut buf[..n]).unwrap();
+        assert_eq!(&buf[..p], msg);
+        let mut bad = buf;
+        bad[0] ^= 1;
+        assert!(open_in_place(&c, 5, &mut bad[..n]).is_none());
+        assert!(open_in_place(&c, 6, &mut buf[..n]).is_none());
+    }
+
+    #[test]
+    fn replay_window() {
+        let mut w = ReplayWindow::new();
+        assert!(w.accept(0));
+        assert!(!w.accept(0));
+        assert!(w.accept(5));
+        assert!(w.accept(1));
+        assert!(!w.accept(1));
+        assert!(w.accept(1100));
+        assert!(!w.accept(5));
+        assert!(w.accept(1099));
+        assert!(!w.accept(1099));
+        assert!(!w.accept(50));
+        assert!(w.accept(1101));
+    }
+}

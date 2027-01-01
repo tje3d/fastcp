@@ -1,0 +1,571 @@
+// Raw IPv4/TCP I/O: AF_PACKET RX + raw-IP TX on Linux, BPF RX + raw-IP TX on macOS,
+// Npcap/WinPcap (wpcap.dll) on Windows.
+#[cfg(not(windows))]
+use std::ffi::CString;
+use std::io;
+#[cfg(not(windows))]
+use std::mem;
+use std::net::Ipv4Addr;
+#[cfg(not(windows))]
+use std::os::raw::{c_int, c_void};
+
+#[derive(Clone, Copy)]
+#[cfg_attr(not(windows), allow(dead_code))]
+pub enum RxFilter {
+    Server { dport: u16 },
+    Client { sport: u16, dport: u16 },
+}
+
+struct TxMeta {
+    off: u32,
+    len: u32,
+    dst: Ipv4Addr,
+}
+
+pub struct TxBatch {
+    data: Vec<u8>,
+    meta: Vec<TxMeta>,
+}
+
+impl TxBatch {
+    pub fn new() -> Self {
+        TxBatch {
+            data: Vec::with_capacity(64 * 1500),
+            meta: Vec::with_capacity(64),
+        }
+    }
+
+    #[inline]
+    pub fn clear(&mut self) {
+        self.data.clear();
+        self.meta.clear();
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.meta.is_empty()
+    }
+
+    /// Reserve `cap` bytes and let `build` write the packet; it returns the used length.
+    #[inline]
+    pub fn push<F: FnOnce(&mut [u8]) -> usize>(&mut self, dst: Ipv4Addr, cap: usize, build: F) {
+        let off = self.data.len();
+        self.data.resize(off + cap, 0);
+        let len = build(&mut self.data[off..off + cap]);
+        debug_assert!(len <= cap && len > 0);
+        self.data.truncate(off + len);
+        self.meta.push(TxMeta { off: off as u32, len: len as u32, dst });
+    }
+}
+
+#[cfg(not(windows))]
+pub fn local_ipv4(iface: &str) -> io::Result<Ipv4Addr> {
+    unsafe {
+        let mut ifap: *mut libc::ifaddrs = std::ptr::null_mut();
+        if libc::getifaddrs(&mut ifap) != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let mut cur = ifap;
+        let mut found = None;
+        while !cur.is_null() {
+            let ifa = &*cur;
+            if !ifa.ifa_addr.is_null() && (*ifa.ifa_addr).sa_family as i32 == libc::AF_INET {
+                let name = std::ffi::CStr::from_ptr(ifa.ifa_name).to_string_lossy();
+                if name == iface {
+                    let sin = &*(ifa.ifa_addr as *const libc::sockaddr_in);
+                    found = Some(Ipv4Addr::from(sin.sin_addr.s_addr.to_ne_bytes()));
+                    break;
+                }
+            }
+            cur = ifa.ifa_next;
+        }
+        libc::freeifaddrs(ifap);
+        found.ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, format!("no IPv4 address on {}", iface)))
+    }
+}
+
+#[cfg(windows)]
+pub fn local_ipv4(iface: &str) -> io::Result<Ipv4Addr> {
+    imp::local_ipv4(iface)
+}
+
+/// Strip Ethernet (and optional 802.1Q VLAN) header, returning the IPv4 packet.
+#[cfg(any(target_os = "macos", windows))]
+#[inline]
+fn strip_ethernet(frame: &[u8]) -> Option<&[u8]> {
+    if frame.len() < 34 {
+        return None;
+    }
+    let mut et = u16::from_be_bytes([frame[12], frame[13]]);
+    let mut off = 14usize;
+    if et == 0x8100 {
+        if frame.len() < 38 {
+            return None;
+        }
+        et = u16::from_be_bytes([frame[16], frame[17]]);
+        off = 18;
+    }
+    if et != 0x0800 {
+        return None;
+    }
+    let ip = &frame[off..];
+    if ip.len() < 20 || (ip[0] >> 4) != 4 {
+        return None;
+    }
+    Some(ip)
+}
+
+#[cfg(target_os = "linux")]
+mod imp {
+    use super::*;
+    use std::os::fd::RawFd;
+
+    const RX_BATCH: usize = 64;
+    const TX_CHUNK: usize = 128;
+    const RX_BUF_SIZE: usize = 2048;
+
+    pub struct RawSocket {
+        rx_fd: RawFd,
+        tx_fd: RawFd,
+        rx_bufs: Box<[[u8; RX_BUF_SIZE]; RX_BATCH]>,
+        rx_msgs: Box<[libc::mmsghdr; RX_BATCH]>,
+        rx_iovs: Box<[libc::iovec; RX_BATCH]>,
+        tx_iovs: Vec<libc::iovec>,
+        tx_msgs: Vec<libc::mmsghdr>,
+        tx_addrs: Vec<libc::sockaddr_in>,
+    }
+
+    impl RawSocket {
+        pub fn open(iface: &str, _filter: RxFilter) -> io::Result<Self> {
+            unsafe {
+                let c_iface = CString::new(iface).map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "bad iface"))?;
+                let ifindex = libc::if_nametoindex(c_iface.as_ptr());
+                if ifindex == 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                let proto = (0x0800u16).to_be() as c_int; // ETH_P_IP
+                let rx_fd = libc::socket(libc::AF_PACKET, libc::SOCK_DGRAM | libc::SOCK_CLOEXEC, proto);
+                if rx_fd < 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                let mut sll: libc::sockaddr_ll = mem::zeroed();
+                sll.sll_family = libc::AF_PACKET as u16;
+                sll.sll_protocol = proto as u16;
+                sll.sll_ifindex = ifindex as i32;
+                if libc::bind(
+                    rx_fd,
+                    &sll as *const _ as *const libc::sockaddr,
+                    mem::size_of::<libc::sockaddr_ll>() as libc::socklen_t,
+                ) < 0
+                {
+                    let e = io::Error::last_os_error();
+                    libc::close(rx_fd);
+                    return Err(e);
+                }
+                let buf_sz: c_int = 8 * 1024 * 1024;
+                libc::setsockopt(rx_fd, libc::SOL_SOCKET, libc::SO_RCVBUF, &buf_sz as *const _ as *const c_void, 4);
+
+                let tx_fd = libc::socket(libc::AF_INET, libc::SOCK_RAW | libc::SOCK_CLOEXEC, libc::IPPROTO_RAW);
+                if tx_fd < 0 {
+                    let e = io::Error::last_os_error();
+                    libc::close(rx_fd);
+                    return Err(e);
+                }
+                let one: c_int = 1;
+                if libc::setsockopt(tx_fd, libc::IPPROTO_IP, libc::IP_HDRINCL, &one as *const _ as *const c_void, 4) < 0 {
+                    let e = io::Error::last_os_error();
+                    libc::close(rx_fd);
+                    libc::close(tx_fd);
+                    return Err(e);
+                }
+                let snd_sz: c_int = 8 * 1024 * 1024;
+                libc::setsockopt(tx_fd, libc::SOL_SOCKET, libc::SO_SNDBUF, &snd_sz as *const _ as *const c_void, 4);
+
+                let mut rx_bufs = Box::new([[0u8; RX_BUF_SIZE]; RX_BATCH]);
+                let mut rx_iovs: Box<[libc::iovec; RX_BATCH]> = Box::new([libc::iovec { iov_base: std::ptr::null_mut(), iov_len: 0 }; RX_BATCH]);
+                for i in 0..RX_BATCH {
+                    rx_iovs[i].iov_base = rx_bufs[i].as_mut_ptr() as *mut c_void;
+                    rx_iovs[i].iov_len = RX_BUF_SIZE;
+                }
+                let mut rx_msgs: Box<[libc::mmsghdr; RX_BATCH]> = Box::new([mem::zeroed(); RX_BATCH]);
+                for i in 0..RX_BATCH {
+                    rx_msgs[i].msg_hdr.msg_iov = &mut rx_iovs[i] as *mut libc::iovec;
+                    rx_msgs[i].msg_hdr.msg_iovlen = 1;
+                }
+                let mut tx_iovs = Vec::with_capacity(TX_CHUNK);
+                tx_iovs.resize(TX_CHUNK, libc::iovec { iov_base: std::ptr::null_mut(), iov_len: 0 });
+                let mut tx_msgs: Vec<libc::mmsghdr> = Vec::with_capacity(TX_CHUNK);
+                tx_msgs.resize(TX_CHUNK, mem::zeroed());
+                let mut tx_addrs: Vec<libc::sockaddr_in> = Vec::with_capacity(TX_CHUNK);
+                tx_addrs.resize(TX_CHUNK, mem::zeroed());
+
+                Ok(RawSocket { rx_fd, tx_fd, rx_bufs, rx_msgs, rx_iovs, tx_iovs, tx_msgs, tx_addrs })
+            }
+        }
+
+        #[inline]
+        pub fn rx_fd(&self) -> c_int {
+            self.rx_fd
+        }
+
+        pub fn recv_packets<F: FnMut(&[u8])>(&mut self, mut f: F) -> io::Result<usize> {
+            let n = unsafe {
+                libc::recvmmsg(
+                    self.rx_fd,
+                    self.rx_msgs.as_mut_ptr(),
+                    RX_BATCH as u32,
+                    libc::MSG_DONTWAIT,
+                    std::ptr::null_mut(),
+                )
+            };
+            if n < 0 {
+                let e = io::Error::last_os_error();
+                if e.kind() == io::ErrorKind::WouldBlock || e.raw_os_error() == Some(libc::EAGAIN) {
+                    return Ok(0);
+                }
+                return Err(e);
+            }
+            let mut count = 0usize;
+            let _ = &self.rx_iovs;
+            for i in 0..n as usize {
+                let len = self.rx_msgs[i].msg_len as usize;
+                if len > 0 {
+                    let len = len.min(RX_BUF_SIZE);
+                    f(&self.rx_bufs[i][..len]);
+                    count += 1;
+                }
+            }
+            Ok(count)
+        }
+
+        pub fn send_packets(&mut self, batch: &TxBatch) -> io::Result<usize> {
+            let n = batch.meta.len();
+            if n == 0 {
+                return Ok(0);
+            }
+            let mut sent_total = 0usize;
+            let mut start = 0usize;
+            let mut stalls = 0u32;
+            while start < n {
+                let chunk = (n - start).min(TX_CHUNK);
+                for j in 0..chunk {
+                    let m = &batch.meta[start + j];
+                    let s = m.off as usize;
+                    let l = m.len as usize;
+                    self.tx_iovs[j] = libc::iovec {
+                        iov_base: batch.data[s..].as_ptr() as *mut c_void,
+                        iov_len: l,
+                    };
+                    let mut sin: libc::sockaddr_in = unsafe { mem::zeroed() };
+                    sin.sin_family = libc::AF_INET as libc::sa_family_t;
+                    sin.sin_addr = libc::in_addr { s_addr: u32::from_ne_bytes(m.dst.octets()) };
+                    self.tx_addrs[j] = sin;
+                    let mh = &mut self.tx_msgs[j];
+                    mh.msg_hdr.msg_name = &mut self.tx_addrs[j] as *mut _ as *mut c_void;
+                    mh.msg_hdr.msg_namelen = mem::size_of::<libc::sockaddr_in>() as libc::socklen_t;
+                    mh.msg_hdr.msg_iov = &mut self.tx_iovs[j] as *mut libc::iovec;
+                    mh.msg_hdr.msg_iovlen = 1;
+                    mh.msg_hdr.msg_control = std::ptr::null_mut();
+                    mh.msg_hdr.msg_controllen = 0;
+                    mh.msg_hdr.msg_flags = 0;
+                }
+                let r = unsafe { libc::sendmmsg(self.tx_fd, self.tx_msgs.as_mut_ptr(), chunk as u32, 0) };
+                if r < 0 {
+                    let e = io::Error::last_os_error();
+                    if matches!(e.raw_os_error(), Some(libc::ENOBUFS) | Some(libc::EAGAIN)) {
+                        stalls += 1;
+                        if stalls > 1000 {
+                            break;
+                        }
+                        unsafe {
+                            let ts = libc::timespec { tv_sec: 0, tv_nsec: 200_000 };
+                            libc::nanosleep(&ts, std::ptr::null_mut());
+                        }
+                        continue;
+                    }
+                    return Err(e);
+                }
+                if r == 0 {
+                    stalls += 1;
+                    if stalls > 1000 {
+                        break;
+                    }
+                    continue;
+                }
+                sent_total += r as usize;
+                start += r as usize;
+                stalls = 0;
+            }
+            Ok(sent_total)
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+mod imp {
+    use super::*;
+    use std::os::fd::RawFd;
+
+    // BPF ioctls from <net/bpf.h> (macOS).
+    const BIOCGBLEN: libc::c_ulong = 0x4004_4266;
+    const BIOCSBLEN: libc::c_ulong = 0xc004_4266;
+    const BIOCSETF: libc::c_ulong = 0x8010_4267;
+    const BIOCSETIF: libc::c_ulong = 0x8020_426c;
+    const BIOCIMMEDIATE: libc::c_ulong = 0x8004_4270;
+    const BIOCSHDRCMPLT: libc::c_ulong = 0x8004_4275;
+    const BIOCSSEESENT: libc::c_ulong = 0x8004_4277;
+
+    #[repr(C)]
+    struct SockFilter {
+        code: u16,
+        jt: u8,
+        jf: u8,
+        k: u32,
+    }
+    #[repr(C)]
+    struct SockProg {
+        len: u32,
+        filter: *const SockFilter,
+    }
+
+    pub struct RawSocket {
+        rx_fd: RawFd,
+        tx_fd: RawFd,
+        bpf_buf: Vec<u8>,
+    }
+
+    fn build_filter(f: RxFilter) -> Vec<SockFilter> {
+        // LD H ABS=0x28, LD B ABS=0x30, JEQ K=0x15, RET K=0x06
+        let ldh = |k: u32| SockFilter { code: 0x28, jt: 0, jf: 0, k };
+        let ldb = |k: u32| SockFilter { code: 0x30, jt: 0, jf: 0, k };
+        let jeq = |k: u32, jt: u8, jf: u8| SockFilter { code: 0x15, jt, jf, k };
+        let ret = |k: u32| SockFilter { code: 0x06, jt: 0, jf: 0, k };
+        match f {
+            RxFilter::Server { dport } => vec![
+                ldh(12),
+                jeq(0x0800, 0, 4), // -> reject at 6
+                ldb(23),
+                jeq(6, 0, 2), // -> reject at 6
+                ldh(36),      // dst port
+                jeq(dport as u32, 1, 0), // true -> accept at 7, false -> reject 6
+                ret(0),
+                ret(0x40000),
+            ],
+            RxFilter::Client { sport, dport } => vec![
+                ldh(12),
+                jeq(0x0800, 0, 6), // -> reject at 8
+                ldb(23),
+                jeq(6, 0, 4), // -> reject at 8
+                ldh(36),      // dst port
+                jeq(dport as u32, 0, 2), // false -> reject 8, true -> src check
+                ldh(34),                 // src port
+                jeq(sport as u32, 1, 0), // true -> accept 9, false -> reject 8
+                ret(0),
+                ret(0x40000),
+            ],
+        }
+    }
+
+    impl RawSocket {
+        pub fn open(iface: &str, filter: RxFilter) -> io::Result<Self> {
+            unsafe {
+                let mut fd: RawFd = -1;
+                let mut last_err = io::Error::new(io::ErrorKind::Other, "no /dev/bpf device");
+                for i in 0..256 {
+                    let path = CString::new(format!("/dev/bpf{}", i)).unwrap();
+                    let f = libc::open(path.as_ptr(), libc::O_RDWR | libc::O_CLOEXEC);
+                    if f >= 0 {
+                        fd = f;
+                        break;
+                    }
+                    last_err = io::Error::last_os_error();
+                    if last_err.raw_os_error() != Some(libc::EBUSY) {
+                        // keep trying in case of transient errors, but normally permission denied is fatal
+                        if last_err.raw_os_error() == Some(libc::EACCES) || last_err.raw_os_error() == Some(libc::EPERM) {
+                            break;
+                        }
+                    }
+                }
+                if fd < 0 {
+                    return Err(last_err);
+                }
+
+                // Buffer length must be set before BIOCSETIF.
+                let mut buf_len: u32 = 1 << 20;
+                if libc::ioctl(fd, BIOCSBLEN, &mut buf_len) < 0 {
+                    buf_len = 1 << 18;
+                    if libc::ioctl(fd, BIOCSBLEN, &mut buf_len) < 0 {
+                        buf_len = 1 << 16;
+                        if libc::ioctl(fd, BIOCSBLEN, &mut buf_len) < 0 {
+                            let e = io::Error::last_os_error();
+                            libc::close(fd);
+                            return Err(io::Error::new(e.kind(), format!("BIOCSBLEN: {}", e)));
+                        }
+                    }
+                }
+
+                let mut ifr: libc::ifreq = mem::zeroed();
+                let name = iface.as_bytes();
+                if name.len() >= ifr.ifr_name.len() {
+                    libc::close(fd);
+                    return Err(io::Error::new(io::ErrorKind::InvalidInput, "iface name too long"));
+                }
+                for (i, &b) in name.iter().enumerate() {
+                    ifr.ifr_name[i] = b as libc::c_char;
+                }
+                if libc::ioctl(fd, BIOCSETIF, &ifr) < 0 {
+                    let e = io::Error::last_os_error();
+                    libc::close(fd);
+                    return Err(io::Error::new(e.kind(), format!("BIOCSETIF: {}", e)));
+                }
+                let one: u32 = 1;
+                let zero: u32 = 0;
+                libc::ioctl(fd, BIOCIMMEDIATE, &one);
+                libc::ioctl(fd, BIOCSHDRCMPLT, &one);
+                libc::ioctl(fd, BIOCSSEESENT, &zero);
+
+                let prog_vec = build_filter(filter);
+                let prog = SockProg { len: prog_vec.len() as u32, filter: prog_vec.as_ptr() };
+                if libc::ioctl(fd, BIOCSETF, &prog) < 0 {
+                    let e = io::Error::last_os_error();
+                    libc::close(fd);
+                    return Err(io::Error::new(e.kind(), format!("BIOCSETF ({} insns): {}", prog_vec.len(), e)));
+                }
+                let mut actual_blen: u32 = 0;
+                if libc::ioctl(fd, BIOCGBLEN, &mut actual_blen) < 0 || actual_blen == 0 {
+                    actual_blen = buf_len;
+                }
+                // Make non-blocking.
+                let flags = libc::fcntl(fd, libc::F_GETFL, 0);
+                libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK);
+
+                // macOS overwrites the IP protocol field with the socket protocol (IPPROTO_RAW => 255),
+                // so use IPPROTO_TCP for the raw-IP TX socket.
+                let tx_fd = libc::socket(libc::AF_INET, libc::SOCK_RAW, libc::IPPROTO_TCP);
+                if tx_fd < 0 {
+                    let e = io::Error::last_os_error();
+                    libc::close(fd);
+                    return Err(io::Error::new(e.kind(), format!("tx raw socket: {}", e)));
+                }
+                // On macOS, raw IP sockets take the IP header by default; setting IP_HDRINCL
+                // makes sendto() fail with EINVAL, so leave it unset.
+                let snd_sz: c_int = 4 * 1024 * 1024;
+                libc::setsockopt(tx_fd, libc::SOL_SOCKET, libc::SO_SNDBUF, &snd_sz as *const _ as *const c_void, 4);
+
+                let bpf_buf = vec![0u8; (actual_blen as usize).max(1 << 16)];
+                Ok(RawSocket { rx_fd: fd, tx_fd, bpf_buf })
+            }
+        }
+
+        #[inline]
+        pub fn rx_fd(&self) -> c_int {
+            self.rx_fd
+        }
+
+        pub fn recv_packets<F: FnMut(&[u8])>(&mut self, mut f: F) -> io::Result<usize> {
+            let mut count = 0usize;
+            for _ in 0..16 {
+                let n = unsafe {
+                    libc::read(
+                        self.rx_fd,
+                        self.bpf_buf.as_mut_ptr() as *mut c_void,
+                        self.bpf_buf.len(),
+                    )
+                };
+                if std::env::var_os("FASTCP_DEBUG").is_some() {
+                    eprintln!("[raw mac rx] read={} err={:?}", n, if n < 0 { io::Error::last_os_error().raw_os_error() } else { None });
+                }
+                if n < 0 {
+                    let e = io::Error::last_os_error();
+                    if e.kind() == io::ErrorKind::WouldBlock || e.raw_os_error() == Some(libc::EAGAIN) {
+                        break;
+                    }
+                    if e.raw_os_error() == Some(libc::EINTR) {
+                        continue;
+                    }
+                    return Err(e);
+                }
+                if n == 0 {
+                    break;
+                }
+                let n = n as usize;
+                let buf = &self.bpf_buf;
+                let mut off = 0usize;
+                while off + 20 <= n {
+                    let caplen = u32::from_ne_bytes([buf[off + 8], buf[off + 9], buf[off + 10], buf[off + 11]]) as usize;
+                    let hdrlen = u16::from_ne_bytes([buf[off + 16], buf[off + 17]]) as usize;
+                    if hdrlen < 18 || off + hdrlen + caplen > n {
+                        break;
+                    }
+                    let frame = &buf[off + hdrlen..off + hdrlen + caplen];
+                    if let Some(ip) = strip_ethernet(frame) {
+                        f(ip);
+                        count += 1;
+                    }
+                    let adv = (hdrlen + caplen + 3) & !3;
+                    if adv == 0 {
+                        break;
+                    }
+                    off += adv;
+                }
+                if n < self.bpf_buf.len() {
+                    // Immediate mode returns after available packets; try again until EAGAIN.
+                    continue;
+                }
+            }
+            Ok(count)
+        }
+
+        pub fn send_packets(&mut self, batch: &TxBatch) -> io::Result<usize> {
+            let mut sent = 0usize;
+            let mut stalls = 0u32;
+            for m in &batch.meta {
+                let s = m.off as usize + 20; // skip IPv4 header: macOS prepends its own for IPPROTO_TCP raw sockets
+                let l = m.len as usize - 20;
+                let mut sin: libc::sockaddr_in = unsafe { mem::zeroed() };
+                sin.sin_len = mem::size_of::<libc::sockaddr_in>() as u8;
+                sin.sin_family = libc::AF_INET as u8;
+                sin.sin_port = 0;
+                sin.sin_addr = libc::in_addr { s_addr: u32::from_ne_bytes(m.dst.octets()) };
+                loop {
+                    let r = unsafe {
+                        libc::sendto(
+                            self.tx_fd,
+                            batch.data[s..].as_ptr() as *const c_void,
+                            l,
+                            0,
+                            &sin as *const _ as *const libc::sockaddr,
+                            mem::size_of::<libc::sockaddr_in>() as libc::socklen_t,
+                        )
+                    };
+                    if r >= 0 {
+                        sent += 1;
+                        stalls = 0;
+                        break;
+                    }
+                    let e = io::Error::last_os_error();
+                    if matches!(e.raw_os_error(), Some(libc::ENOBUFS) | Some(libc::EAGAIN)) {
+                        stalls += 1;
+                        if stalls > 1000 {
+                            return Ok(sent);
+                        }
+                        unsafe {
+                            let ts = libc::timespec { tv_sec: 0, tv_nsec: 200_000 };
+                            libc::nanosleep(&ts, std::ptr::null_mut());
+                        }
+                        continue;
+                    }
+                    return Err(e);
+                }
+            }
+            Ok(sent)
+        }
+    }
+
+}
+
+#[cfg(windows)]
+#[path = "raw_win.rs"]
+mod imp;
+
+pub use imp::RawSocket;

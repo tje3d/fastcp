@@ -1,0 +1,14 @@
+# Build output
+/target/
+/dist/
+
+# Client configuration (may contain secrets)
+fastcp.conf
+*.conf.local
+
+# OS / editor noise
+.DS_Store
+Thumbs.db
+*.swp
+*.log
+*.pdb

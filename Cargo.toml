@@ -1,0 +1,27 @@
+[package]
+name = "fastcp"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.77"
+description = "High-performance UDP-over-fake-TCP tunnel in Rust (Linux, macOS, Windows)"
+license = "MIT"
+repository = "https://github.com/tje3d/fastcp"
+homepage = "https://github.com/tje3d/fastcp"
+readme = "README.md"
+authors = ["Moein Porkamel"]
+keywords = ["tunnel", "udp", "tcp", "networking", "rust"]
+categories = ["network-programming", "command-line-utilities"]
+
+[dependencies]
+aes-gcm = "0.10"
+blake3 = "1"
+
+[target.'cfg(not(windows))'.dependencies]
+libc = "0.2"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+panic = "abort"
+strip = true
